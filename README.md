@@ -51,7 +51,7 @@ The application code is unchanged in behaviour. Instead of a Supabase project, a
 
 ## Install on Cloudflare
 
-You need a Cloudflare account on the Workers Paid plan, a domain on Cloudflare, Node.js 22+, `psql`, and Docker (or Cloudflare Workers Builds) to build the app image.
+You need a Cloudflare account on the Workers Paid plan, a domain on Cloudflare, Node.js 22+ with npm 11+ (Node 24 ships it), `psql`, and Docker (or Cloudflare Workers Builds) to build the app image.
 
 ```bash
 git clone https://github.com/levelpartner/nonox.git

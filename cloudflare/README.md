@@ -22,7 +22,7 @@ The database is not in a Container because Container disks are temporary. Planet
 ## Requirements
 
 - Cloudflare account on **Workers Paid** (Containers need it) and a domain on Cloudflare.
-- Node.js 22+, `psql` (PostgreSQL client 16+).
+- Node.js 22+ with npm 11+ (Node 24 ships it; on Node 22 run `npm install -g npm@11`), `psql` (PostgreSQL client 16+).
 - Docker or a compatible engine to build the app image when you deploy from your machine, or Workers Builds (see below).
 
 ## First deployment

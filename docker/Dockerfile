@@ -10,9 +10,11 @@ RUN apk upgrade --no-cache && apk add --no-cache libc6-compat
 FROM base AS deps
 WORKDIR /app
 # The private repo builds from its lockfile; the public tree has none and
-# installs the exact versions pinned in package.json.
+# installs the exact versions pinned in package.json. Without a lockfile the
+# npm 10 that ships with Node 22 crashes resolving vitest's optional peers
+# ("Cannot read properties of null (reading 'edgesOut')"); npm 11 does not.
 COPY package.json package-lock.json* .npmrc ./
-RUN if [ -f package-lock.json ]; then npm ci; else npm install --no-fund --no-audit; fi
+RUN if [ -f package-lock.json ]; then npm ci; else npm install -g npm@11.18.0 && npm install --no-fund --no-audit; fi
 
 # ── Stage 3: Builder ──
 FROM base AS builder
