@@ -1,0 +1,453 @@
+'use client'
+
+import { useState, type ReactNode } from 'react'
+import { declaredAvgifterNote, effectiveRow, effectiveRunTotals } from '@/lib/salary/effective-figures'
+import { regionalSupportForRun } from '@/lib/salary/regional-support'
+import { runRowVacation } from '@/lib/salary/run-row-vacation'
+import Link from 'next/link'
+import { useRouter } from 'next/navigation'
+import { useTranslations } from 'next-intl'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { DetailSection } from '@/components/ui/detail-section'
+import { InfoTooltip } from '@/components/ui/info-tooltip'
+import { TH_CLASS, TD_CLASS } from '@/components/ui/dry-table'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import { DocumentArrowDownIcon, ReceiptRefundIcon, TrashIcon } from '@/components/icons'
+import { cn } from '@/lib/utils'
+import { roundOre } from '@/lib/money'
+import type { EmployeeMasked, SalaryRunEmployee } from '@/types'
+import { formatRunAmount, periodLabelOf, type RunDetail } from './types'
+
+type SreWithEmployee = SalaryRunEmployee & {
+  employee?: {
+    first_name: string
+    last_name: string
+    // The run detail endpoint returns the masked display form under this key;
+    // the encrypted `personnummer` column never reaches the client.
+    personnummer_masked: string
+    default_dimensions?: Record<string, string>
+    f_skatt_status?: string | null
+    // The employee's live pay fields: what a draft's calculation prices.
+    salary_type?: string | null
+    monthly_salary?: number | null
+    hourly_rate?: number | null
+    employment_degree?: number | null
+  }
+}
+
+/**
+ * How a row is paid, in the figures the next calculation uses. A draft
+ * prices the employee's live pay type, rate and degree, and the row's own
+ * monthly salary unless the pay type changed since the employee joined the
+ * run: then the employee's (lib/salary/run-calculation.ts, base-salary-line.ts).
+ * Past draft the row's own columns are the only figures there are.
+ */
+function payBasis(sre: SalaryRunEmployee, isDraft: boolean) {
+  const employee = (sre as SreWithEmployee).employee
+  const live = isDraft ? employee : undefined
+  const salaryType = live?.salary_type || sre.salary_type
+  const typeChanged = salaryType !== sre.salary_type
+  return {
+    salaryType,
+    monthlySalary: typeChanged ? (salaryType === 'monthly' ? live?.monthly_salary || 0 : 0) : sre.monthly_salary,
+    hourlyRate: live?.hourly_rate ?? null,
+    degree: Number(live?.employment_degree ?? sre.employment_degree),
+  }
+}
+
+interface RunEmployeesTableProps {
+  run: RunDetail
+  runId: string
+  employees: SalaryRunEmployee[]
+  availableEmployees: EmployeeMasked[]
+  canWrite: boolean
+  actionLoading: string | null
+  dimensionsEnabled: boolean
+  isCalculated: boolean
+  onAddEmployee: (employeeId: string) => void
+  onRemoveEmployee: (employeeId: string, name: string) => void
+  onSalaryEdit: (employeeId: string, raw: string, previous: number) => void
+  /**
+   * Registered utlägg per employee that are not yet on any payslip (#2331):
+   * drives the per-row "Lägg till utlägg" control in a draft.
+   */
+  openExpenseClaims?: Record<string, { count: number; total_sek: number }>
+  onAddExpenseClaims?: (employeeId: string, name: string) => void
+}
+
+export function RunEmployeesTable({
+  run,
+  runId,
+  employees,
+  availableEmployees,
+  canWrite,
+  actionLoading,
+  dimensionsEnabled,
+  isCalculated,
+  onAddEmployee,
+  onRemoveEmployee,
+  onSalaryEdit,
+  openExpenseClaims,
+  onAddExpenseClaims,
+}: RunEmployeesTableProps) {
+  const t = useTranslations('salary_run')
+  const router = useRouter()
+  const [addEmployeeKey, setAddEmployeeKey] = useState(0)
+
+  const addedEmployeeIds = new Set(employees.map(e => e.employee_id))
+  const notAdded = availableEmployees.filter(e => !addedEmployeeIds.has(e.id))
+  const canRemoveEmployee = run.status === 'draft' && canWrite
+  const isDraft = run.status === 'draft'
+  // Gross is a calculated figure: while the calculation is not current
+  // (isCalculated, lib/salary/calculation-state.ts) the row shows the salary
+  // the next calculation starts from, never the stale gross.
+  const showInputSalary = isDraft || !isCalculated
+  // An hourly-paid row has no monthly salary: hourly gross is timlön x
+  // hours, so its cell shows the timlön (crm#1337) and the column is plain
+  // "Lön" once the roster has one.
+  const anyHourlyInput =
+    showInputSalary && employees.some(sre => payBasis(sre, isDraft).salaryType === 'hourly')
+
+  // Δ vs the latest booked run: hidden on the first-ever run and before
+  // calculation (gross is 0 until then, the diff would be noise).
+  const previous = run.previous_run ?? null
+  const showDiff = previous != null && isCalculated
+
+  function diffNode(sre: SalaryRunEmployee) {
+    if (!previous) return null
+    const prev = previous.by_employee[sre.employee_id]
+    if (!prev) {
+      // A new employee is the exception worth a chip; a plain delta is text.
+      return (
+        <Badge variant="secondary" className="font-normal">
+          {t('diff_new_employee')}
+        </Badge>
+      )
+    }
+    const delta = roundOre(sre.gross_salary - prev.gross)
+    if (delta === 0) return null
+    const sign = delta > 0 ? '+' : '−'
+    return (
+      <span className="text-xs text-muted-foreground tabular-nums">
+        {sign}
+        {formatRunAmount(Math.abs(delta))}
+      </span>
+    )
+  }
+
+  const numericTh = cn(TH_CLASS, 'text-right')
+  const numericTd = cn(TD_CLASS, 'text-right tabular-nums')
+  // The Summa row: the list's own cells (so each sum sits exactly under its
+  // column), under the strong rule and in the strong ink.
+  const totalTd = cn(TD_CLASS, 'border-b-0 border-t-total font-medium text-strong tabular-nums')
+  const totalNumericTd = cn(totalTd, 'text-right')
+
+  // The run's totals sit under their columns (no stat strip above the table):
+  // a Summa row once there are two rows to add up; with one, the row is the
+  // total. The same effective figures as the booking and the AGI.
+  const totals = effectiveRunTotals(employees)
+  const showTotals = isCalculated && employees.length > 1
+  const anyVacationPaidOnly = employees.some(sre => {
+    const v = runRowVacation(sre)
+    return v.accrued === 0 && v.paidOut !== 0
+  })
+  // The whole-krona avgift the AGI declares and Skatteverket draws (crm#1149),
+  // and the regionalt stöd the AGI subtracts (PH 208): read off the avgifter
+  // total, or off the one row's avgifter when that row is the total.
+  const declared = isCalculated ? declaredAvgifterNote(employees, run.calculation_params) : null
+  const regional = isCalculated ? regionalSupportForRun(employees, run.calculation_params) : null
+  const avgifterNote: ReactNode =
+    declared || regional ? (
+      <span className="block space-y-1 tabular-nums">
+        {declared && (
+          <span className="block">
+            {t('kpi_avgifter_declared', { amount: formatRunAmount(declared.declared) })}. {t('avgifter_declared_help')}
+          </span>
+        )}
+        {regional && (
+          <span className="block">{t('kpi_avgifter_regional_support', { amount: formatRunAmount(regional.deduction) })}</span>
+        )}
+      </span>
+    ) : null
+  const withAvgifterNote = (amount: number) =>
+    avgifterNote ? (
+      // No icon: it would push the figure out of its column. The dotted
+      // underline and the help cursor mark it.
+      <InfoTooltip content={avgifterNote} align="end" iconClassName="hidden">
+        <span className="underline decoration-dotted decoration-foreground/40 underline-offset-[3px]">{formatRunAmount(amount)}</span>
+      </InfoTooltip>
+    ) : (
+      formatRunAmount(amount)
+    )
+
+  return (
+    <DetailSection
+      kicker={t('employees_title', { count: employees.length })}
+      aside={
+        isDraft && canWrite && notAdded.length > 0 ? (
+          <Select
+            key={addEmployeeKey}
+            onValueChange={value => {
+              onAddEmployee(value)
+              setAddEmployeeKey(k => k + 1)
+            }}
+          >
+            <SelectTrigger className="-my-1 h-8 w-[200px] text-sm">
+              <SelectValue placeholder={t('add_employee_placeholder')} />
+            </SelectTrigger>
+            <SelectContent>
+              {notAdded.map(emp => (
+                <SelectItem key={emp.id} value={emp.id}>
+                  {emp.first_name} {emp.last_name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        ) : undefined
+      }
+    >
+      {employees.length === 0 ? (
+        <p className="text-sm text-muted-foreground">{t('no_employees_yet')}</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-[13px]">
+            <thead>
+              <tr>
+                <th className={cn(TH_CLASS, 'pl-0')}>{t('th_employee')}</th>
+                {showDiff && previous && (
+                  <th className={TH_CLASS}>{t('th_diff', { period: periodLabelOf(previous) })}</th>
+                )}
+                <th className={numericTh}>
+                  {showInputSalary ? (anyHourlyInput ? t('th_pay') : t('th_monthly_salary')) : t('th_gross')}
+                </th>
+                {isCalculated && (
+                  <>
+                    <th className={numericTh}>{t('th_tax')}</th>
+                    <th className={numericTh}>{t('th_net')}</th>
+                    <th className={numericTh}>{t('th_avgifter')}</th>
+                    <th className={numericTh}>{t('th_vacation')}</th>
+                    <th className={numericTh}>{t('th_employer_cost')}</th>
+                  </>
+                )}
+                <th className={cn(TH_CLASS, 'pr-0 text-right')}>
+                  <span className="sr-only">{t('th_payslip')}</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {employees.map(sre => {
+                const employee = (sre as SreWithEmployee).employee
+                const name = employee
+                  ? `${employee.first_name} ${employee.last_name}`
+                  : `${t('employee_fallback')} ${sre.employee_id.slice(0, 8)}...`
+                const dims = employee?.default_dimensions ?? {}
+                const dimLabel = Object.keys(dims)
+                  .sort((a, b) => Number(a) - Number(b))
+                  .map(k => dims[k])
+                  .join(' · ')
+                // The figures the booking and the AGI use (effectiveRow): an
+                // avgifter override on an F-skatt row is ignored there, so here.
+                const figures = effectiveRow({ ...sre, employee })
+                const taxValue = figures.tax_withheld
+                const avgifterValue = figures.avgifter_amount
+                const netValue = figures.net_salary
+                // Semester: the accrued semesterlöneskuld, or, when the payslip
+                // pays semesterersättning with the salary (vacation_rule
+                // 'semesterersattning' accrues nothing), that amount marked as
+                // part of the pay instead of a bare 0 kr (crm#2017).
+                const vacation = runRowVacation(sre)
+                const vacationPaidOnly = vacation.accrued === 0 && vacation.paidOut !== 0
+                const basis = payBasis(sre, isDraft)
+                const hourlyInput = showInputSalary && basis.salaryType === 'hourly'
+                const editableSalary = isDraft && canWrite && basis.salaryType === 'monthly'
+                const primaryNumber = showInputSalary ? basis.monthlySalary : sre.gross_salary
+                // In a draft the number on the row is the full-time monthly salary
+                // the engine multiplies by the employee's sysselsättningsgrad. Below
+                // 100 % that product is not obvious from the input alone (a 10 %
+                // employee typed 45 310 to get a 4 531 kr gross), so spell it out
+                // as a muted suffix right after the number instead of only in
+                // Beräkningsdetaljer.
+                const degree = basis.degree
+                const showDegreeHint =
+                  isDraft && basis.salaryType === 'monthly' && Number.isFinite(degree) && degree < 100
+                const degreeHint = showDegreeHint ? (
+                  <span className="text-xs text-muted-foreground tabular-nums whitespace-nowrap">
+                    {t('degree_hint', {
+                      degree: degree.toLocaleString('sv-SE'),
+                      amount: formatRunAmount(roundOre((basis.monthlySalary || 0) * (degree / 100))),
+                    })}
+                  </span>
+                ) : null
+                const removing = actionLoading === `remove-${sre.employee_id}`
+                const openClaims = openExpenseClaims?.[sre.employee_id]
+                const addingClaims = actionLoading === `expense-claims-${sre.employee_id}`
+                const showAddClaims =
+                  isDraft && canWrite && onAddExpenseClaims != null && openClaims != null && openClaims.count > 0
+
+                return (
+                  <tr
+                    key={sre.id}
+                    className="group cursor-pointer transition-colors duration-150 hover:bg-secondary/35"
+                    onClick={() => router.push(`/salary/runs/${runId}/employees/${sre.employee_id}`)}
+                  >
+                    <td className={cn(TD_CLASS, 'pl-0')}>
+                      <Link
+                        href={`/salary/runs/${runId}/employees/${sre.employee_id}`}
+                        className="font-medium hover:underline"
+                        onClick={e => e.stopPropagation()}
+                      >
+                        {name}
+                      </Link>
+                      {dimensionsEnabled && dimLabel && (
+                        <span data-ph-mask="" className="ml-2 text-xs text-muted-foreground">
+                          {dimLabel}
+                        </span>
+                      )}
+                    </td>
+                    {showDiff && <td className={TD_CLASS}>{diffNode(sre)}</td>}
+                    <td className={numericTd}>
+                      <span className="inline-flex items-center justify-end gap-2">
+                        {editableSalary ? (
+                          <Input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            defaultValue={basis.monthlySalary}
+                            onClick={e => e.stopPropagation()}
+                            onBlur={e => onSalaryEdit(sre.employee_id, e.target.value, basis.monthlySalary)}
+                            disabled={actionLoading === `salary-${sre.employee_id}`}
+                            aria-label={t('salary_input_aria', { name })}
+                            className="-my-1 h-8 w-28 text-right tabular-nums"
+                          />
+                        ) : hourlyInput ? (
+                          <span>
+                            {basis.hourlyRate != null
+                              ? t('hourly_rate_cell', { amount: formatRunAmount(basis.hourlyRate) })
+                              : t('hourly_pay_cell')}
+                          </span>
+                        ) : (
+                          <span>{formatRunAmount(primaryNumber)}</span>
+                        )}
+                        {degreeHint}
+                      </span>
+                    </td>
+                    {isCalculated && (
+                      <>
+                        <td className={numericTd}>{formatRunAmount(taxValue)}</td>
+                        <td className={numericTd}>{formatRunAmount(netValue)}</td>
+                        <td
+                          className={numericTd}
+                          // A tap that opens the note does not open the employee.
+                          onClick={avgifterNote && !showTotals ? e => e.stopPropagation() : undefined}
+                        >
+                          {showTotals ? formatRunAmount(avgifterValue) : withAvgifterNote(avgifterValue)}
+                        </td>
+                        <td className={numericTd}>
+                          <span className="inline-flex items-center justify-end gap-2">
+                            <span>{formatRunAmount(vacationPaidOnly ? vacation.paidOut : vacation.accrued)}</span>
+                            {vacation.paidOut !== 0 && (
+                              <span className="text-xs text-muted-foreground whitespace-nowrap">
+                                {vacationPaidOnly
+                                  ? t('vacation_in_pay')
+                                  : t('vacation_in_pay_extra', { amount: formatRunAmount(vacation.paidOut) })}
+                              </span>
+                            )}
+                          </span>
+                        </td>
+                        <td className={numericTd}>{formatRunAmount(figures.employer_cost)}</td>
+                      </>
+                    )}
+                    <td className={cn(TD_CLASS, 'pr-0 text-right')}>
+                      <span className="-my-1 inline-flex items-center justify-end gap-1">
+                        {/* Utlägg repaid with this salary: pulls the employee's
+                            registered claims onto the payslip (#2331). */}
+                        {showAddClaims && (
+                          <Button
+                            variant="ghost"
+                            className="text-muted-foreground hover:text-foreground"
+                            onClick={e => {
+                              e.stopPropagation()
+                              onAddExpenseClaims(sre.employee_id, name)
+                            }}
+                            loading={addingClaims}
+                            title={t('add_expense_claims_title')}
+                            aria-label={t('add_expense_claims_aria', { name })}
+                          >
+                            {!addingClaims && <ReceiptRefundIcon className="h-4 w-4" />}
+                            <span className="tabular-nums">
+                              {t('add_expense_claims', {
+                                count: openClaims.count,
+                                amount: formatRunAmount(openClaims.total_sek),
+                              })}
+                            </span>
+                          </Button>
+                        )}
+                        {/* Payslip PDF: the copy the employee receives, so it
+                            follows the payslip section switches in Settings.
+                            A preview, so opening it never fixes the run's
+                            sections. Employer cost and every calculation step
+                            stay on this page (Beräkningsdetaljer, the Kostnad column). */}
+                        <a
+                          href={`/api/salary/runs/${runId}/payslips/${sre.employee_id}/pdf?audience=employee&preview=1`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={e => e.stopPropagation()}
+                          className="inline-flex h-8 w-8 items-center justify-center text-muted-foreground transition-colors hover:text-foreground"
+                          title={t('view_payslip_title')}
+                          aria-label={t('view_payslip_title')}
+                        >
+                          <DocumentArrowDownIcon className="h-4 w-4" />
+                        </a>
+                        {canRemoveEmployee && (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="text-muted-foreground hover:text-destructive"
+                            onClick={e => {
+                              e.stopPropagation()
+                              onRemoveEmployee(sre.employee_id, name)
+                            }}
+                            loading={removing}
+                            aria-label={t('remove_employee_aria', { name })}
+                            title={t('remove_employee_title')}
+                          >
+                            {!removing && <TrashIcon className="h-4 w-4" />}
+                          </Button>
+                        )}
+                      </span>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+            {showTotals && (
+              <tfoot>
+                <tr>
+                  <td className={cn(totalTd, 'pl-0')}>{t('th_total')}</td>
+                  {showDiff && <td className={totalTd} />}
+                  <td className={totalNumericTd}>{formatRunAmount(totals.total_gross)}</td>
+                  <td className={totalNumericTd}>{formatRunAmount(totals.total_tax)}</td>
+                  <td className={totalNumericTd}>{formatRunAmount(totals.total_net)}</td>
+                  <td className={totalNumericTd}>{withAvgifterNote(totals.total_avgifter)}</td>
+                  <td className={totalNumericTd}>
+                    {anyVacationPaidOnly ? null : formatRunAmount(totals.total_vacation_accrual)}
+                  </td>
+                  <td className={totalNumericTd}>{formatRunAmount(totals.total_employer_cost)}</td>
+                  <td className={cn(totalTd, 'pr-0')} />
+                </tr>
+              </tfoot>
+            )}
+          </table>
+        </div>
+      )}
+    </DetailSection>
+  )
+}

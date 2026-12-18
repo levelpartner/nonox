@@ -1,0 +1,477 @@
+/**
+ * Underlag import: attach a folder of receipt files to already-migrated
+ * verifikat, using nothing but the voucher reference in each filename.
+ *
+ * A SIE file carries the ledger but not the underlag, so a migrating customer
+ * has to bring the receipts over separately. Systems that export both name each
+ * receipt after its verifikat (`A31_<id>.pdf`), and the SIE import preserved
+ * that same identity on every entry, so the pairing is a lookup rather than an
+ * interpretation. No AI, no amount matching, no date windows.
+ *
+ * This module only PLANS. Nothing here writes: the plan goes back to the user,
+ * who approves it, and each approved row is then attached one file at a time.
+ * That split is deliberate: linking a document to a posted verifikat makes it
+ * räkenskapsinformation, which can never be re-pointed (BFL 7 kap), so a bulk
+ * write with no preview would be an unrecoverable mistake by design.
+ *
+ * EVERY plan is scoped to one fiscal year, which the user declares. That is not
+ * ceremony. Source systems restart voucher numbering every year and a filename
+ * carries no year, so `A31` alone does not identify a verifikat. An earlier
+ * version resolved company-wide and treated "only one candidate exists" as
+ * proof of identity: with a partial migration, or with the year's A31 among the
+ * vouchers the importer skipped (empty, single-line, unbalanced), that silently
+ * attached a 2023 receipt to a 2025 verifikat, permanently. Cardinality is not
+ * identity. Scoping cannot make the year inferable, so it makes it asserted:
+ * a file can only ever land in the year the user named.
+ */
+
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
+import { parseVoucherRefFromFileName } from '@/lib/documents/filename-voucher-ref'
+import {
+  buildVoucherIndex,
+  candidatesForNumber,
+  candidatesForRef,
+  fetchFiscalPeriods,
+  fetchVouchersForNumbers,
+  hasSourceRefVouchers,
+  sourceRefKey,
+  sourceVoucherLabel,
+  voucherLabel,
+  type FiscalPeriodRow,
+  type VoucherRow,
+} from '@/lib/documents/voucher-ref-resolver'
+import { dbError } from '@/lib/errors/db-error'
+import { readLinkBasis } from '@/lib/links/link-basis'
+import { fetchAllRows } from '@/lib/supabase/fetch-all'
+import { readInSlices } from '@/lib/supabase/read-in-slices'
+
+export type UnderlagPlanStatus =
+  /** Exactly one open verifikat: safe to pre-select. */
+  | 'matched'
+  /** Resolved, but the filename gave no series: a human confirms the pick. */
+  | 'needs_confirmation'
+  /** The ref exists in several fiscal years: the user picks which one. */
+  | 'ambiguous'
+  /** The only candidate sits in a closed or locked period: the DB will refuse. */
+  | 'period_locked'
+  /** Parsed a ref, but no migrated verifikat carries it. */
+  | 'no_match'
+  /** The filename carries no readable voucher reference. */
+  | 'unparsed'
+
+export interface UnderlagPlanCandidate {
+  journal_entry_id: string
+  /** Our own label after renumbering, e.g. `A47`. */
+  voucher_label: string | null
+  /** The label the source system used, i.e. what the filename says, e.g. `A31`. */
+  source_voucher_label: string | null
+  entry_date: string
+  description: string | null
+  period_locked: boolean
+}
+
+export interface UnderlagPlanRow {
+  file_name: string
+  status: UnderlagPlanStatus
+  parsed_ref: { series: string | null; number: number } | null
+  /** The single resolved target, when there is exactly one. */
+  journal_entry_id: string | null
+  /** Every candidate, so an ambiguous row can be resolved by hand. */
+  candidates: UnderlagPlanCandidate[]
+}
+
+export interface UnderlagPlanSummary {
+  total: number
+  matched: number
+  needs_confirmation: number
+  ambiguous: number
+  period_locked: number
+  no_match: number
+  unparsed: number
+}
+
+export interface UnderlagPlan {
+  rows: UnderlagPlanRow[]
+  summary: UnderlagPlanSummary
+  /** The fiscal year every row in this plan was resolved against. */
+  fiscal_period_id: string
+  /**
+   * True when the SELECTED fiscal year holds no migrated entry carrying a
+   * source voucher ref. Either that year was never imported from SIE, or the
+   * import predates the columns (added 2026-04-21 and never backfilled), in
+   * which case filename matching cannot work for it at all and the UI must say
+   * so instead of showing 400 misses. Often it just means the wrong year is
+   * selected, which is the first thing worth telling the user.
+   */
+  no_source_refs: boolean
+}
+
+/**
+ * enforce_period_lock_documents' condition (migration 20240101000017, never
+ * changed): a document cannot be linked to a verifikat whose fiscal period is
+ * closed or locked. The company lock date does not apply to documents. Shared
+ * with nonox_link_documents_to_vouchers so both receipt-migration previews
+ * predict the same refusal.
+ */
+export function isPeriodLocked(period: Pick<FiscalPeriodRow, 'is_closed' | 'locked_at'> | undefined): boolean {
+  return period ? period.is_closed || period.locked_at !== null : false
+}
+
+function toCandidate(entry: VoucherRow, periods: Map<string, FiscalPeriodRow>): UnderlagPlanCandidate {
+  return {
+    journal_entry_id: entry.id,
+    voucher_label: voucherLabel(entry),
+    source_voucher_label: sourceVoucherLabel(entry),
+    entry_date: entry.entry_date,
+    description: entry.description ?? null,
+    period_locked: isPeriodLocked(periods.get(entry.fiscal_period_id)),
+  }
+}
+
+function emptySummary(): UnderlagPlanSummary {
+  return {
+    total: 0,
+    matched: 0,
+    needs_confirmation: 0,
+    ambiguous: 0,
+    period_locked: 0,
+    no_match: 0,
+    unparsed: 0,
+  }
+}
+
+/**
+ * Build the match plan for a set of filenames, inside one declared fiscal year.
+ * Reads only: no upload, no link.
+ *
+ * The same function backs the preview and the per-file attach check, so the
+ * server can never link a file to a verifikat the preview would not have
+ * proposed.
+ */
+export async function buildUnderlagPlan(
+  supabase: SupabaseClient,
+  companyId: string,
+  fileNames: string[],
+  fiscalPeriodId: string,
+): Promise<UnderlagPlan> {
+  const parsed = fileNames.map((fileName) => ({
+    fileName,
+    ref: parseVoucherRefFromFileName(fileName),
+  }))
+
+  const numbers = parsed.map((p) => p.ref?.number).filter((n): n is number => n != null)
+
+  const [vouchers, periodRows] = await Promise.all([
+    fetchVouchersForNumbers(supabase, companyId, numbers, fiscalPeriodId),
+    fetchFiscalPeriods(supabase, companyId),
+  ])
+
+  // The single most important line in this module: candidates outside the
+  // declared year are dropped BEFORE the index is built, so no downstream
+  // branch can ever see, count or propose one.
+  const index = buildVoucherIndex(
+    vouchers.filter((entry) => entry.fiscal_period_id === fiscalPeriodId),
+  )
+  const periods = new Map(periodRows.map((p) => [p.id, p]))
+
+  const summary = emptySummary()
+  summary.total = parsed.length
+
+  const rows: UnderlagPlanRow[] = parsed.map(({ fileName, ref }) => {
+    if (!ref) {
+      summary.unparsed++
+      return {
+        file_name: fileName,
+        status: 'unparsed',
+        parsed_ref: null,
+        journal_entry_id: null,
+        candidates: [],
+      }
+    }
+
+    const parsedRef = { series: ref.series, number: ref.number }
+    const entries = ref.series
+      ? candidatesForRef(index, { series: ref.series, number: ref.number })
+      : candidatesForNumber(index, ref.number)
+    const candidates = entries.map((entry) => toCandidate(entry, periods))
+
+    if (candidates.length === 0) {
+      summary.no_match++
+      return {
+        file_name: fileName,
+        status: 'no_match',
+        parsed_ref: parsedRef,
+        journal_entry_id: null,
+        candidates: [],
+      }
+    }
+
+    if (candidates.length > 1) {
+      // Inside one fiscal year a source ref should be unique, so this is either
+      // a re-imported year or a series-less filename hitting several series.
+      // Hand the choice back rather than pick.
+      summary.ambiguous++
+      return {
+        file_name: fileName,
+        status: 'ambiguous',
+        parsed_ref: parsedRef,
+        journal_entry_id: null,
+        candidates,
+      }
+    }
+
+    const only = candidates[0]
+    if (only.period_locked) {
+      summary.period_locked++
+      return {
+        file_name: fileName,
+        status: 'period_locked',
+        parsed_ref: parsedRef,
+        journal_entry_id: only.journal_entry_id,
+        candidates,
+      }
+    }
+
+    if (!ref.autoSelectable) {
+      summary.needs_confirmation++
+      return {
+        file_name: fileName,
+        status: 'needs_confirmation',
+        parsed_ref: parsedRef,
+        journal_entry_id: only.journal_entry_id,
+        candidates,
+      }
+    }
+
+    summary.matched++
+    return {
+      file_name: fileName,
+      status: 'matched',
+      parsed_ref: parsedRef,
+      journal_entry_id: only.journal_entry_id,
+      candidates,
+    }
+  })
+
+  // Only worth a round-trip when nothing landed: the answer distinguishes
+  // "wrong filenames" from "this year holds no source refs to match against",
+  // which most often means the wrong year is selected.
+  const no_source_refs =
+    summary.matched + summary.needs_confirmation + summary.ambiguous + summary.period_locked === 0
+      ? !(await hasSourceRefVouchers(supabase, companyId, fiscalPeriodId))
+      : false
+
+  return { rows, summary, fiscal_period_id: fiscalPeriodId, no_source_refs }
+}
+
+/**
+ * Whether attaching `fileName` to `journalEntryId` is permitted by the plan.
+ *
+ * Guards the attach route against a stale or wrong client: the file the browser
+ * uploads must land on a verifikat the preview would propose for that name.
+ * `fiscalPeriodId` is the caller-supplied declared year, which the route has
+ * ALREADY asserted equal to the target entry's own period before calling this;
+ * this function only decides the filename-to-target question inside that year.
+ *
+ * `override` marks a deliberate manual assignment. It is honored ONLY when the
+ * filename is unresolvable in the declared year (no parse, or no candidate):
+ * a filename the resolver CAN place must land where it points, override or
+ * not, otherwise a lying client could scatter cleanly-named underlag across
+ * arbitrary same-year verifikat. The shipped UI only ever overrides rows whose
+ * filenames resolved to nothing, so this costs it no capability.
+ */
+export async function planPermitsAttach(
+  supabase: SupabaseClient,
+  companyId: string,
+  fileName: string,
+  journalEntryId: string,
+  fiscalPeriodId: string,
+  override: boolean,
+): Promise<boolean> {
+  const plan = await buildUnderlagPlan(supabase, companyId, [fileName], fiscalPeriodId)
+  const row = plan.rows[0]
+  if (!row) return false
+  if (row.candidates.some((candidate) => candidate.journal_entry_id === journalEntryId)) {
+    return true
+  }
+  return override && row.candidates.length === 0
+}
+
+/** The rule every link this import makes by a filename records (link_evidence.rule_id). */
+export const UNDERLAG_FILENAME_RULE_ID = 'underlag_filename_reference'
+
+/** The verifikat a file is about to be attached to, as the attach route read it. */
+export interface UnderlagAttachTarget {
+  id: string
+  fiscal_period_id: string | null
+  source_voucher_series: string | null
+  source_voucher_number: number | null
+}
+
+/**
+ * The verifikat that already holds the file's bytes, named the way the receipt
+ * hunt names one (UnderlagElsewhere, lib/receipt-hunt/underlag-elsewhere.ts).
+ */
+export interface UnderlagHeldElsewhere {
+  /** NoNox's own label for it ("A12"), '-' when it cannot be read. */
+  voucher: string
+  journal_entry_id: string
+  entry_date: string | null
+  /** The current document on it that has these bytes. */
+  document_id: string
+}
+
+interface HeldCopy {
+  id: string
+  journal_entry_id: string
+  link_evidence: unknown
+}
+
+interface HolderEntry {
+  id: string
+  fiscal_period_id: string | null
+  entry_date: string
+  voucher_series: string | null
+  voucher_number: number | null
+  source_voucher_series: string | null
+  source_voucher_number: number | null
+}
+
+function sourceRefOf(entry: Pick<HolderEntry, 'source_voucher_series' | 'source_voucher_number'>): string | null {
+  return entry.source_voucher_series && entry.source_voucher_number != null
+    ? sourceRefKey(entry.source_voucher_series, entry.source_voucher_number)
+    : null
+}
+
+/**
+ * Whether the copy on `holder` and the one about to go on `target` are both
+ * the old system's own word. An export lists a file once per verifikat that
+ * had it (an invoice and its payment, a statement covering several fees),
+ * each copy named after its own verifikat with its series, so two copies this
+ * import placed by two such names are both the source's. A bare number is
+ * not such a name: it can be a supplier invoice number (`42_...`), and one
+ * bare name confirmed against two series is one name read twice. The same
+ * source verifikat in another year is not the export's word either: the
+ * numbering restarts every year and the filename carries no year, so that is
+ * one file from one year's export resolved again in another year. The same
+ * source verifikat in the same year is the copy a year imported again carries
+ * (isLiveCopy, voucher-ref-resolver.ts).
+ */
+function isTheExportsOwnCopy(
+  copy: HeldCopy,
+  holder: HolderEntry | undefined,
+  target: UnderlagAttachTarget,
+  filename: string | null,
+): boolean {
+  if (!filename || !holder) return false
+  if (parseVoucherRefFromFileName(filename)?.series == null) return false
+  if (readLinkBasis({ link_evidence: copy.link_evidence }).evidence?.rule_id !== UNDERLAG_FILENAME_RULE_ID) return false
+  const held = sourceRefOf(holder)
+  const wanted = sourceRefOf(target)
+  if (!held || !wanted) return false
+  if (held !== wanted) return true
+  return holder.fiscal_period_id === target.fiscal_period_id
+}
+
+/**
+ * The verifikat that keeps a file off `target`, or null when it may be
+ * attached: one that already holds the same bytes (SHA-256) as current
+ * underlag in the company.
+ *
+ * The plan sees only filenames, and a filename is weak evidence: its number
+ * may be another year's verifikat or a supplier invoice number. A link to a
+ * posted verifikat can never be moved (enforce_document_journal_entry_immutability),
+ * so where the bytes already sit is the stronger word. It wins over the
+ * filename unless both copies are the export's own (isTheExportsOwnCopy): a
+ * copy the provider migration carried over, one a person placed, one from the
+ * inbox, one from before links recorded their basis, or one this import made
+ * from the same number in another year keeps the file where it is.
+ *
+ * `filename` is the name the target was resolved from, or null for a target
+ * the person picked by hand (override): their word on which verifikat, given
+ * without knowing the file already has one, is never the export's.
+ *
+ * Bytes already on `target` itself answer null: a re-run converges on the
+ * row already there, as before.
+ *
+ * Reads only. A copy placed between this read and the attach is not seen, as
+ * with every SELECT-then-insert dedupe (dedupeByContent in document-service.ts).
+ * Throws when a read fails, so a failure never reads as "nowhere else".
+ */
+export async function underlagHeldElsewhere(
+  supabase: SupabaseClient,
+  companyId: string,
+  sha256Hash: string,
+  target: UnderlagAttachTarget,
+  options: { filename: string | null },
+): Promise<UnderlagHeldElsewhere | null> {
+  const copies = await fetchAllRows<HeldCopy>(({ from, to }) =>
+    supabase
+      .from('document_attachments')
+      .select('id, journal_entry_id, link_evidence, created_at')
+      .eq('company_id', companyId)
+      .eq('sha256_hash', sha256Hash)
+      .eq('is_current_version', true)
+      .not('journal_entry_id', 'is', null)
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(from, to),
+  )
+  if (copies.length === 0 || copies.some((copy) => copy.journal_entry_id === target.id)) return null
+
+  const { data: holderRows, error: holderError } = await readInSlices<HolderEntry>(
+    [...new Set(copies.map((copy) => copy.journal_entry_id))],
+    (ids) =>
+      supabase
+        .from('journal_entries')
+        .select('id, fiscal_period_id, entry_date, voucher_series, voucher_number, source_voucher_series, source_voucher_number')
+        .eq('company_id', companyId)
+        .in('id', ids),
+  )
+  if (holderError) throw dbError(holderError, 'underlag attach: holder lookup failed')
+  const holders = new Map(holderRows.map((row) => [row.id, row]))
+
+  for (const copy of copies) {
+    const holder = holders.get(copy.journal_entry_id)
+    if (isTheExportsOwnCopy(copy, holder, target, options.filename)) continue
+    return {
+      voucher: holder ? formatVoucher(holder) : '-',
+      journal_entry_id: copy.journal_entry_id,
+      entry_date: holder?.entry_date ?? null,
+      document_id: copy.id,
+    }
+  }
+  return null
+}
+
+/** "A12 (2023-03-14)", or null when the verifikat has no number to show. */
+function namedVoucher(voucher: string, entryDate: string | null): string | null {
+  if (voucher === '-') return null
+  return entryDate ? `${voucher} (${entryDate})` : voucher
+}
+
+/**
+ * The refusal, naming where the file already is and where the import would
+ * have put it: the result list shows only the file, and the two dates are
+ * what tell a file from another year's export. Unnamed, it is the
+ * registry's UNDERLAG_ALREADY_ELSEWHERE text word for word.
+ */
+export function underlagHeldElsewhereMessages(
+  held: Pick<UnderlagHeldElsewhere, 'voucher' | 'entry_date'>,
+  target: { voucher_series?: string | null; voucher_number?: number | null; entry_date?: string | null },
+): { message_sv: string; message_en: string } {
+  const holder = namedVoucher(held.voucher, held.entry_date)
+  const targetLabel = formatVoucher(target)
+  const here = namedVoucher(targetLabel, target.entry_date ?? null)
+  return {
+    message_sv:
+      `Filen är redan underlag på ${holder ? `verifikation ${holder}` : 'en annan verifikation'} ` +
+      `och kopplas därför inte till ${here ?? 'den här verifikationen'}. ` +
+      `Hör filen till båda, öppna ${here ? targetLabel : 'verifikationen'} och lägg till filen med Lägg till underlag.`,
+    message_en:
+      `The file is already underlag on ${holder ? `verifikat ${holder}` : 'another verifikat'}, ` +
+      `so it was not attached to ${here ?? 'this verifikat'}. ` +
+      `If it belongs to both, open ${here ? targetLabel : 'the verifikat'} and add the file with Add document.`,
+  }
+}

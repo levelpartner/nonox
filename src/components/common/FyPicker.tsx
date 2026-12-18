@@ -1,0 +1,151 @@
+'use client'
+
+import { useEffect, useMemo, useRef } from 'react'
+import { useTranslations } from 'next-intl'
+import { useCompany } from '@/contexts/CompanyContext'
+import { ContextPicker } from '@/components/common/ContextPicker'
+import { STORAGE_KEY_PREFIX, ALL_YEARS_VALUE } from '@/components/common/fiscal-year-storage'
+import { useFiscalPeriods } from '@/lib/reference-data/hooks'
+import { prepareFiscalPeriods, resolveInitialFiscalScope } from '@/lib/reference-data/fiscal-scope'
+import { fiscalYearShortName } from '@/lib/bookkeeping/suggest-fiscal-period'
+import type { FiscalPeriod } from '@/types'
+
+interface FyPickerProps {
+  /** Current selection. `null` means "all years": no filter applied. */
+  value: string | null
+  /**
+   * Called with the selected period id (or null for "all years") and the
+   * matching FiscalPeriod so callers avoid an extra fetch.
+   */
+  onChange: (periodId: string | null, period?: FiscalPeriod | null) => void
+  /** Include an "Alla räkenskapsår" option that clears the filter. */
+  includeAllOption?: boolean
+  /** Only show periods that have started (Reports-style filter). */
+  hideFuturePeriods?: boolean
+  /**
+   * Auto-select the most recently ENDED period on load instead of restoring
+   * the shared per-company scope or falling back to the newest started one.
+   * For filing surfaces (helårsmoms): only an ended räkenskapsår can be
+   * declared, so the newest started period is the one default that is always
+   * wrong there. Manual picks still work.
+   */
+  preferLatestEnded?: boolean
+  /**
+   * Never auto-select on load, from ANY source: not the newest-period
+   * fallback, and not a selection persisted by an earlier session. The picker
+   * stays empty until the user chooses, every session.
+   *
+   * The default behaviour (restore or pick the newest) is right for a filter,
+   * where a sensible default beats an empty page. It is wrong where the year
+   * is an ASSERTION the user is making rather than a view they are narrowing:
+   * the underlag import resolves voucher references inside the chosen year and
+   * writes irreversible links. A pre-filled newest year would let a 2023 batch
+   * land in 2026, and a restored LAST-USED year is aimed even worse: in a
+   * multi-year migration the user is by definition moving to a year other than
+   * last time. Within one sitting the caller carries the choice in its own
+   * state (the wizard's reset() keeps it), which covers multi-batch runs
+   * without any cross-session hazard.
+   */
+  requireExplicitChoice?: boolean
+  className?: string
+}
+
+/**
+ * Fiscal-year context picker (UI-migration plan PR 3): the chip-dropdown
+ * "Räkenskapsår 2026" with a check on the active choice and closed/locked
+ * years annotated. Same controlled API as FiscalYearSelector: it opens on
+ * the person's app-wide year (the sidebar's stored pick) and never writes
+ * it, so a year chosen here stays on this page.
+ */
+export function FyPicker({
+  value,
+  onChange,
+  includeAllOption = true,
+  hideFuturePeriods = false,
+  preferLatestEnded = false,
+  requireExplicitChoice = false,
+  className,
+}: FyPickerProps) {
+  const { company } = useCompany()
+  const t = useTranslations('fiscal_year')
+  // Session-cached and seeded by the dashboard layout, so on a normal visit
+  // the list is already here on the first render: the restore below runs in
+  // the first effect tick without a network round trip.
+  const { periods: cachedPeriods, isLoading } = useFiscalPeriods()
+  const periods = useMemo(() => prepareFiscalPeriods(cachedPeriods, hideFuturePeriods), [cachedPeriods, hideFuturePeriods])
+  const loaded = !isLoading
+  // Restore once per company load, not on every background revalidation of
+  // the cached list (which would re-fire onChange mid-session).
+  const restoredForRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (!company?.id || !loaded || restoredForRef.current === company.id) return
+    restoredForRef.current = company.id
+
+    // Open on the person's app-wide year (the sidebar's stored pick, read
+    // only; FiscalYearSelector reads the same key).
+    //
+    // requireExplicitChoice gates this WHOLE block, not individual branches:
+    // every path in here ends in an unprompted onChange (restore, the
+    // ALL_YEARS-stored fallback, newest-period, preferLatestEnded), and a
+    // per-branch gate already missed one of them once. Nothing auto-fires;
+    // the picker stays empty until a human picks.
+    if (value === null && !requireExplicitChoice && typeof window !== 'undefined') {
+      const stored = window.localStorage.getItem(STORAGE_KEY_PREFIX + company.id)
+      const pick = resolveInitialFiscalScope(periods, stored, { includeAllOption, preferLatestEnded })
+      if (pick) onChange(pick.periodId, pick.period)
+    }
+  // onChange is a lifecycle callback here: it fires once per load, not on
+  // parent re-renders that re-create it. `value` is read once at restore.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [company?.id, loaded, periods])
+
+  const handleChange = (id: string) => {
+    const nextId = id === ALL_YEARS_VALUE ? null : id
+    // A pick here is the page's own (a filing year, an import's year) and is
+    // never persisted: the stored key is the person's app-wide year, which
+    // only the sidebar sets (FiscalScopeProvider).
+    onChange(nextId, nextId ? periods.find((p) => p.id === nextId) ?? null : null)
+  }
+
+  const annotationFor = (p: FiscalPeriod) =>
+    p.locked_at ? t('badge_locked').toLowerCase() : p.is_closed ? t('badge_closed').toLowerCase() : undefined
+
+  const selected = value ? periods.find((p) => p.id === value) : null
+  // The chip carries the label itself, so a generated name shows only its year
+  // ("Räkenskapsår 2026", "Fiscal year 2026", never "Fiscal year Räkenskapsår
+  // 2026" or "Räkenskapsår FY 2026", crm#1380). A hand-written name that
+  // already contains the label is shown as is, so the chip never doubles up.
+  const chipLabel = (p: FiscalPeriod) => {
+    const name = fiscalYearShortName(p.name)
+    return name.toLowerCase().includes(t('label').toLowerCase()) ? name : `${t('label')} ${name}`
+  }
+  const triggerLabel = selected
+    ? chipLabel(selected)
+    : includeAllOption
+      ? t('all_years')
+      : loaded
+        ? t('placeholder')
+        : t('loading')
+
+  const items = [
+    ...(includeAllOption ? [{ id: ALL_YEARS_VALUE, label: t('all_years') }] : []),
+    ...periods.map((p) => ({
+      id: p.id,
+      label: p.name,
+      annotation: annotationFor(p),
+    })),
+  ]
+
+  return (
+    <ContextPicker
+      items={items}
+      value={value ?? (includeAllOption ? ALL_YEARS_VALUE : null)}
+      onChange={handleChange}
+      triggerLabel={triggerLabel}
+      disabled={!loaded || periods.length === 0}
+      ariaLabel={t('label')}
+      className={className}
+    />
+  )
+}

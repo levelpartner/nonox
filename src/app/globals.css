@@ -1,0 +1,1601 @@
+@import "tailwindcss";
+@plugin "@tailwindcss/typography";
+@custom-variant dark (&:where(.dark, .dark *));
+/* Translucent chrome turns solid for people who ask for less transparency
+   (macOS and iOS "Reduce transparency"): reduced-transparency:bg-background. */
+@custom-variant reduced-transparency (@media (prefers-reduced-transparency: reduce));
+
+/* ─────────────────────────────────────────────────────────────────────────
+ * Spacing scale: locked.
+ * Card padding: p-6. Section gap: space-y-8. Form/control gap: gap-4.
+ * Allowed Tailwind values: 1, 2, 3, 4, 6, 8, 10, 12. No 2.5 / 5.
+ * Sidebar width is md:w-64 (256px); main offset matches md:pl-64.
+ * ───────────────────────────────────────────────────────────────────────── */
+
+:root {
+  color-scheme: light;
+
+  /* Navigation widths (frame layout): the rail on the frame (--rail-w) and
+     the area sidebar, the left column of the page panel (--side-w). Each is
+     written once, as a plain length. --nav-w is their sum, derived here and
+     never written as a number: where the page itself starts, which overlays
+     pinned to the page read (the floating bulk bar, the full-height item
+     view). A script cannot parse a calc(), so the assistant panel adds the
+     same two lengths (AgentSheet readNavWidth, navWidthFromParts).
+     The rail is as wide as the longest area name needs beside its icon and
+     no wider: an 84px label ("Bookkeeping" is 81px and "Inställningar" 78px
+     at 13px/500) after the 16px icon and an 8px gap, 8px inside the row and
+     6px to the rail's edges. The
+     sidebar is 220px, and the prototype's 320px from a 1440px window up
+     (override below the :root block), where the page keeps more room than
+     it has on a 1280px laptop at 220px. */
+  --rail-w: 136px;
+  --side-w: 220px;
+  --nav-w: calc(var(--rail-w) + var(--side-w));
+  /* Settings: width of the one control column every settings row shares
+     (components/settings/SettingsRows.tsx), so fields and switches align. */
+  --settings-control-w: 400px;
+
+  /* Height the mobile bottom nav (DashboardNav) reserves at the viewport
+     bottom: its 4rem tab row plus the device safe-area inset. The nav sizes
+     itself from this token, and every fixed or sticky surface pinned to the
+     bottom of a page offsets by it: bottom-[calc(var(--bottom-nav-h)+1rem)]
+     for a floating bar, bottom-[var(--bottom-nav-h)] for a sticky one. A bar
+     at bottom-4 is fully covered by the nav on a phone (#2738). The token is
+     0px from md up (override below the :root block), where the nav is
+     hidden, so one class serves both viewports without an md: pair.
+
+     Bottom-edge stacking order, low to high: floating page bars z-30 and
+     z-40, the assistant handle z-[45], the mobile nav and its menu sheet
+     z-50 (the same layer as dialogs and popovers), the agent sheet and
+     system prompts z-[60], toasts z-[100]. Bars stay BELOW the nav on
+     purpose: the offset clears them, not stacking, so the menu sheet still
+     covers them. */
+  --bottom-nav-h: calc(4rem + env(safe-area-inset-bottom, 0px));
+
+  /* Width the docked assistant panel claims from the page panel. Default is
+     the plain frame gutter, so the layout is correct before any JS runs; the
+     agent provider raises it while the panel is docked and clears it again. */
+  --agent-dock-w: 10px;
+
+  /* Light palette (2026-12-15): the levelpartner.ai app look, a gray-blue
+     ink scale and a blue primary on a light gray panel between white
+     sidebars. Every value is an HSL triplet because
+     data-palette and the white-label brand (lib/branding/brand-style.ts)
+     override these tokens as triplets. The washes and lines carry their own
+     alpha inside the triplet ("H S% L% / a"): they are translucent ink, so
+     one token reads the same on the panel, the frame and a floating layer.
+     Raw CSS that adds an alpha to one of them composes it with color-mix(),
+     never hsl(var(--x) / a). Text tokens stay opaque (precomputed on the
+     panel) so they never depend on what sits behind them. */
+
+  /* Ink rgb(28 24 18) at .90 on the panel: body text and values. */
+  --background: 0 0% 100%;
+  --foreground: 218 24% 27%;
+  /* #101828: titles, amounts, the active choice. */
+  --strong: 220 43% 11%;
+  /* #475467: labels, table headers, idle tabs, quiet button text. */
+  --label: 216 18% 34%;
+  /* #98A2B3: icons, placeholders, quiet subtitles, sort arrows. */
+  --faint: 218 15% 65%;
+  /* #F9FAFB: the table header row and small inset fills. */
+  --head: 210 20% 98%;
+  /* #004EEB: the selected tab and segment text. */
+  --active: 220 100% 46%;
+
+  /* White: the sidebars around the page panel. */
+  --frame: 0 0% 100%;
+
+  --card: 0 0% 100%;
+  --card-foreground: 218 24% 27%;
+
+  --popover: 0 0% 100%;
+  --popover-foreground: 218 24% 27%;
+
+  /* The raised control surface: buttons, fields, the segmented thumb.
+     White on the panel in light; one step above the floating layer in dark. */
+  --control: 0 0% 100%;
+
+  /* Ink; the primary button draws it translucent (bg-primary/88). */
+  --primary: 220 87% 51%;
+  --primary-foreground: 0 0% 100%;
+
+  /* Warm wash rgb(120 96 56): .10 marks the selected choice; Tailwind's
+     /60 (.06) is the hover tint and /35 (.035) the row hover. */
+  --secondary: 216 24% 96%;
+  --secondary-foreground: 220 43% 11%;
+
+  --muted: 216 24% 96%;
+  /* Ink .62: the lowest text tier. AA on the panel (4.9:1) and on the frame
+     (4.8:1); nothing uses a lighter tier. */
+  --muted-foreground: 221 13% 46%;
+
+  --accent: 216 24% 96%;
+  --accent-foreground: 220 43% 11%;
+
+  /* #B42318 */
+  --destructive: 4 76% 40%;
+  --destructive-foreground: 0 0% 100%;
+
+  /* Outlines of single objects (a file, a dropzone, a chosen row). */
+  --border: 220 17% 93%;
+  --input: 220 17% 93%;
+  /* Dividers: drawn 0.5px (border-hairline); totals and Summa rules. */
+  --line: 220 17% 93%;
+  --line-strong: 217 16% 84%;
+  /* Keyboard focus: the primary blue. */
+  --ring: 220 87% 51%;
+
+  /* Radius base: rounded-lg 8px (fields), rounded-md 6px (buttons, chips),
+     rounded-sm 4px (leaves). See the radius ladder in design.md. */
+  --radius: 0.5rem;
+
+  /* Green #067647: positive status text, income, check marks. */
+  --success: 155 90% 24%;
+  --success-foreground: 0 0% 100%;
+
+  /* Amber #DC6803: warning glyphs and bars, never small text. */
+  --warning: 28 97% 44%;
+  --warning-foreground: 220 43% 11%;
+
+  /* #B54708: the attention line (.attn / AttnLine) and any amber text. */
+  --attn: 22 92% 37%;
+
+  /* Status tints and borders: pills, delta badges and callouts. */
+  --success-tint: 145 81% 96%;
+  --success-border: 144 68% 80%;
+  --attn-tint: 45 100% 96%;
+  --attn-border: 44 98% 77%;
+  --destructive-tint: 5 86% 97%;
+  --destructive-border: 3 96% 89%;
+
+  --warm-accent: 38 45% 52%;
+
+  /* Chart colors */
+  /* A comparison pair (in/out, income/costs), board Rapporter-v3: blue and
+     ochre, never a good-or-bad red and green. */
+  --chart-1: 243 75% 59%;
+  --chart-2: 142 76% 36%;
+  --chart-3: 220 100% 66%;
+  --chart-4: 34 94% 50%;
+
+  /* Custom tokens: Inter for everything, headline numbers included. */
+  --font-display: var(--font-inter), system-ui, sans-serif;
+  --font-body: var(--font-inter), system-ui, sans-serif;
+
+  /* Shadows (Stil v3). --sh is the hairline lift every raised control and
+     single object carries instead of a border; --sh-h its hover; --sh-pop
+     the floating layers (menus, popovers, dialogs, drawers, toasts). The
+     --shadow-* names are kept for overlays that already reference them. */
+  --sh: 0 0 0 1px rgb(234 236 240);
+  --sh-h: 0 0 0 1px rgb(208 213 221);
+  --sh-pop: 0 0 0 1px rgb(234 236 240), 0 1px 3px rgb(16 24 40 / 0.1), 0 1px 2px rgb(16 24 40 / 0.06);
+  /* The one card shadow: content cards (charts, tables, panels). */
+  --sh-card: 0 0 0 1px rgb(234 236 240), 0 1px 3px rgb(16 24 40 / 0.1), 0 1px 2px rgb(16 24 40 / 0.06);
+  --shadow-sm: var(--sh);
+  --shadow-md: var(--sh-pop);
+  --shadow-lg: var(--sh-pop);
+  /* Frosted chrome: the top bar and floating bars (72% surface + blur). */
+  /* A drawer's edge and its shadow cast to the left over the page. */
+  --sh-drawer: 0 0 0 0.5px rgb(28 24 18 / 0.08), -16px 0 40px -16px rgb(28 24 18 / 0.22);
+  /* The page panel's own edge on the frame (no border). */
+  --sh-panel: 0 0 0 1px rgb(234 236 240);
+  --material: rgb(255 255 255 / 0.72);
+  /* The veil behind a dialog: dims the whole window, sidebar included. */
+  --veil: rgb(28 24 18 / 0.16);
+
+  /* Animation */
+  --ease-out: cubic-bezier(0.25, 0.46, 0.45, 0.94);
+  /* Strong ease-out for content entry. The --ease-out above is easeOutQuad,
+     the weak built-in shape; it is deliberately left alone because this :root
+     block is unlayered and therefore shadows Tailwind's own `ease-out` token,
+     so retiming it would retime every ease-out utility in the app. New entry
+     animations should use this one. */
+  --ease-emphasized: cubic-bezier(0.22, 1, 0.36, 1);
+  /* Three speeds (design.md, "Motion"): press for the pointer-down response
+     (a button or chip scales to .97), fast for state changes (hover, color,
+     chevrons, toggles), base for layout changes (expand/collapse, drawers,
+     content entry). Tailwind's duration-100 / -150 / -300 are the same
+     values; check:guards rejects every other duration. There is no spring
+     token: nothing in the app overshoots. */
+  --duration-press: 100ms;
+  --duration-fast: 150ms;
+  --duration-base: 300ms;
+}
+
+/* Named easing utilities (ease-emphasized, ease-drawer) so components never
+   paste a cubic-bezier literal. --ease-drawer is the sheet curve shared by
+   the slide-over, the agent sheet and the page panel's resize. */
+@theme {
+  --ease-emphasized: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
+  /* The Stil v3 type scale (polish P8, 2026-10-31), set as Tailwind's own
+     named sizes so every text-* on every page follows it: 12px labels and
+     meta, 13px body and rows, 15px titles, 20px the rare page heading, and
+     24/28/32px for Hedvig headline numbers only. 14px, 17px and 18px are
+     gone; text-lg is the 16px title size like text-base. */
+  --text-xs: 0.75rem;
+  --text-xs--line-height: 1rem;
+  --text-sm: 0.8125rem;
+  --text-sm--line-height: 1.25rem;
+  --text-base: 1rem;
+  --text-base--line-height: 1.5rem;
+  --text-lg: 1rem;
+  --text-lg--line-height: 1.5rem;
+  --text-xl: 1.25rem;
+  --text-xl--line-height: 1.75rem;
+  --text-2xl: 1.5rem;
+  --text-2xl--line-height: 2rem;
+  --text-3xl: 1.75rem;
+  --text-3xl--line-height: 2.25rem;
+  --text-4xl: 2rem;
+  --text-4xl--line-height: 2.5rem;
+}
+
+/* The area sidebar at the prototype's width where the window has room for it. */
+@media (min-width: 90rem) {
+  :root {
+    --side-w: 320px;
+  }
+}
+
+/* From md the bottom nav is hidden (DashboardNav is md:hidden), so nothing
+   needs to clear it. Mirrors Tailwind's md breakpoint (48rem). */
+@media (min-width: 48rem) {
+  :root {
+    --bottom-nav-h: 0px;
+  }
+}
+
+/* While the assistant panel's width handle is being dragged, the page margin
+   must track the cursor 1:1: the page panel's 300ms margin transition would
+   trail the drag and leave a gap. AgentSheet sets the attribute for the
+   duration of the drag only. */
+:root[data-agent-resizing] #main-content {
+  transition: none !important;
+}
+
+/* Dark (Stil v3, neutral): dark drops the warm tint. Four surface steps,
+   frame < panel < floating layer < raised control, and white ink tiers raised
+   from the light alphas so every text tier passes AA on the panel and on the
+   floating layer (contrast table on the canvas board Stil-v3-dark). */
+.dark {
+  --label: 240 2% 76%;
+  --faint: 240 1% 58%;
+  --head: 240 3% 14%;
+  --active: 218 100% 72%;
+  --success-tint: 148 40% 16%;
+  --success-border: 148 40% 28%;
+  --attn-tint: 40 50% 15%;
+  --attn-border: 40 50% 28%;
+  --destructive-tint: 5 50% 16%;
+  --destructive-border: 5 50% 30%;
+  color-scheme: dark;
+
+  /* #1C1C1E panel; ink white .94 (15.1:1) */
+  --background: 240 3% 11%;
+  --foreground: 240 4% 95%;
+  /* #F5F5F7 */
+  --strong: 240 11% 96%;
+
+  /* #0D0D0D */
+  --frame: 0 0% 5%;
+
+  --card: 240 3% 11%;
+  --card-foreground: 240 4% 95%;
+
+  /* #262628: menus, popovers, dialogs, drawers */
+  --popover: 240 3% 15%;
+  --popover-foreground: 240 4% 95%;
+
+  /* #2C2C2F */
+  --control: 240 3% 18%;
+
+  /* The primary button is a light chip with dark text. */
+  --primary: 0 0% 98%;
+  --primary-foreground: 240 4% 9%;
+
+  --secondary: 0 0% 100% / 0.08;
+  --secondary-foreground: 240 11% 96%;
+
+  --muted: 0 0% 100% / 0.06;
+  /* White .64 (7.6:1 on the panel, 7.0:1 on a floating layer) */
+  --muted-foreground: 240 1% 68%;
+
+  --accent: 0 0% 100% / 0.06;
+  --accent-foreground: 240 11% 96%;
+
+  /* #FF7B6E */
+  --destructive: 5 100% 72%;
+  --destructive-foreground: 240 4% 9%;
+
+  --border: 0 0% 100% / 0.12;
+  --input: 0 0% 100% / 0.14;
+  --line: 0 0% 100% / 0.1;
+  --line-strong: 0 0% 100% / 0.2;
+  /* #6EA4FF */
+  --ring: 218 100% 72%;
+
+  /* Income text #52CF8C */
+  --success: 148 57% 57%;
+  --success-foreground: 240 4% 9%;
+
+  /* #F0B232, text-safe in dark (9.0:1) */
+  --warning: 40 86% 57%;
+  --warning-foreground: 240 4% 9%;
+
+  --attn: 40 86% 57%;
+
+  --warm-accent: 38 42% 58%;
+
+  /* Charts differ in lightness, not only hue. */
+  --chart-1: 207 70% 70%;
+  --chart-2: 35 50% 53%;
+  --chart-3: 40 86% 57%;
+  --chart-4: 240 1% 65%;
+
+  --sh: 0 0 0 0.5px rgb(255 255 255 / 0.12), 0 1px 2px 0 rgb(0 0 0 / 0.6);
+  --sh-h: 0 0 0 0.5px rgb(255 255 255 / 0.18), 0 1px 3px 0 rgb(0 0 0 / 0.6);
+  --sh-pop: 0 0 0 0.5px rgb(255 255 255 / 0.1), 0 16px 36px -12px rgb(0 0 0 / 0.7), 0 1px 2px 0 rgb(0 0 0 / 0.5);
+  --sh-drawer: 0 0 0 0.5px rgb(255 255 255 / 0.1), -16px 0 40px -16px rgb(0 0 0 / 0.7);
+  --sh-panel: 0 0 0 0.5px rgb(255 255 255 / 0.06);
+  --material: rgb(30 30 32 / 0.72);
+  --veil: rgb(0 0 0 / 0.55);
+}
+
+/* Color palettes are independent of appearance mode. next-themes continues
+   to own the .dark class while data-palette replaces only semantic chrome
+   tokens. Preview swatches share these rules so their colors cannot drift.
+   Neutral is the default (it is always applied), so it repeats the :root and
+   .dark values; the tinted palettes follow the same Stil v3 recipe in their
+   own hue: an opaque ink, a translucent wash of the primary hue for selected
+   and hover, and translucent lines of the ink for outlines and dividers. */
+:root[data-palette="neutral"],
+[data-palette-preview="neutral"] {
+  --background: 0 0% 100%;
+  --foreground: 218 24% 27%;
+  --frame: 0 0% 100%;
+  --primary: 220 87% 51%;
+  --secondary: 216 24% 96%;
+  --muted: 216 24% 96%;
+  --accent: 216 24% 96%;
+  --border: 220 17% 93%;
+  --input: 220 17% 93%;
+  --line: 220 17% 93%;
+  --line-strong: 217 16% 84%;
+}
+
+.dark[data-palette="neutral"],
+.dark [data-palette-preview="neutral"] {
+  --background: 240 3% 11%;
+  --foreground: 240 4% 95%;
+  --frame: 0 0% 5%;
+  --primary: 0 0% 98%;
+  --secondary: 0 0% 100% / 0.08;
+  --muted: 0 0% 100% / 0.06;
+  --accent: 0 0% 100% / 0.06;
+  --border: 0 0% 100% / 0.12;
+  --input: 0 0% 100% / 0.14;
+  --line: 0 0% 100% / 0.1;
+  --line-strong: 0 0% 100% / 0.2;
+}
+
+:root[data-palette="indigo"],
+[data-palette-preview="indigo"] {
+  --background: 228 42% 98%;
+  --foreground: 229 30% 14%;
+  --strong: 229 34% 10%;
+  --frame: 228 52% 94%;
+  --card: 0 0% 100%;
+  --card-foreground: 229 30% 14%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 229 30% 14%;
+  --primary: 231 48% 34%;
+  --primary-foreground: 225 40% 98%;
+  --secondary: 231 48% 34% / 0.1;
+  --secondary-foreground: 229 30% 14%;
+  --muted: 231 48% 34% / 0.07;
+  --muted-foreground: 229 20% 38%;
+  --accent: 231 48% 34% / 0.07;
+  --accent-foreground: 229 30% 14%;
+  --border: 229 30% 14% / 0.12;
+  --input: 229 30% 14% / 0.14;
+  --line: 229 30% 14% / 0.09;
+  --line-strong: 229 30% 14% / 0.2;
+  --ring: 231 48% 34%;
+}
+
+.dark[data-palette="indigo"],
+.dark [data-palette-preview="indigo"] {
+  --background: 231 28% 7%;
+  --foreground: 228 22% 89%;
+  --strong: 228 30% 95%;
+  --frame: 232 34% 4%;
+  --card: 231 28% 7%;
+  --card-foreground: 228 22% 89%;
+  --popover: 231 24% 11%;
+  --popover-foreground: 228 22% 89%;
+  --control: 231 22% 15%;
+  --primary: 228 58% 74%;
+  --primary-foreground: 231 25% 10%;
+  --secondary: 228 58% 74% / 0.12;
+  --secondary-foreground: 228 22% 89%;
+  --muted: 228 58% 74% / 0.08;
+  --muted-foreground: 228 16% 64%;
+  --accent: 228 58% 74% / 0.08;
+  --accent-foreground: 228 22% 89%;
+  --border: 228 22% 89% / 0.12;
+  --input: 228 22% 89% / 0.14;
+  --line: 228 22% 89% / 0.1;
+  --line-strong: 228 22% 89% / 0.2;
+  --ring: 228 58% 74%;
+}
+
+:root[data-palette="forest"],
+[data-palette-preview="forest"] {
+  --background: 145 25% 98%;
+  --foreground: 150 24% 12%;
+  --strong: 150 28% 8%;
+  --frame: 140 38% 93%;
+  --card: 0 0% 100%;
+  --card-foreground: 150 24% 12%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 150 24% 12%;
+  --primary: 151 42% 28%;
+  --primary-foreground: 140 30% 98%;
+  --secondary: 151 42% 28% / 0.1;
+  --secondary-foreground: 150 24% 12%;
+  --muted: 151 42% 28% / 0.07;
+  --muted-foreground: 148 18% 34%;
+  --accent: 151 42% 28% / 0.07;
+  --accent-foreground: 150 24% 12%;
+  --border: 150 24% 12% / 0.12;
+  --input: 150 24% 12% / 0.14;
+  --line: 150 24% 12% / 0.09;
+  --line-strong: 150 24% 12% / 0.2;
+  --ring: 151 42% 28%;
+}
+
+.dark[data-palette="forest"],
+.dark [data-palette-preview="forest"] {
+  --background: 150 22% 6%;
+  --foreground: 140 15% 88%;
+  --strong: 140 20% 95%;
+  --frame: 150 28% 4%;
+  --card: 150 22% 6%;
+  --card-foreground: 140 15% 88%;
+  --popover: 150 19% 10%;
+  --popover-foreground: 140 15% 88%;
+  --control: 150 17% 14%;
+  --primary: 145 38% 66%;
+  --primary-foreground: 150 18% 8%;
+  --secondary: 145 38% 66% / 0.12;
+  --secondary-foreground: 140 15% 88%;
+  --muted: 145 38% 66% / 0.08;
+  --muted-foreground: 143 14% 62%;
+  --accent: 145 38% 66% / 0.08;
+  --accent-foreground: 140 15% 88%;
+  --border: 140 15% 88% / 0.12;
+  --input: 140 15% 88% / 0.14;
+  --line: 140 15% 88% / 0.1;
+  --line-strong: 140 15% 88% / 0.2;
+  --ring: 145 38% 66%;
+}
+
+:root[data-palette="sand"],
+[data-palette-preview="sand"] {
+  --background: 42 52% 97%;
+  --foreground: 28 23% 13%;
+  --strong: 28 28% 9%;
+  --frame: 39 56% 91%;
+  --card: 42 45% 98%;
+  --card-foreground: 28 23% 13%;
+  --popover: 42 45% 98%;
+  --popover-foreground: 28 23% 13%;
+  --control: 42 45% 99%;
+  --primary: 24 36% 30%;
+  --primary-foreground: 42 35% 98%;
+  --secondary: 24 36% 30% / 0.1;
+  --secondary-foreground: 28 23% 13%;
+  --muted: 24 36% 30% / 0.07;
+  --muted-foreground: 28 18% 34%;
+  --accent: 24 36% 30% / 0.07;
+  --accent-foreground: 28 23% 13%;
+  --border: 28 23% 13% / 0.12;
+  --input: 28 23% 13% / 0.14;
+  --line: 28 23% 13% / 0.09;
+  --line-strong: 28 23% 13% / 0.2;
+  --ring: 24 36% 30%;
+}
+
+.dark[data-palette="sand"],
+.dark [data-palette-preview="sand"] {
+  --background: 28 22% 7%;
+  --foreground: 39 20% 88%;
+  --strong: 39 25% 95%;
+  --frame: 25 26% 4%;
+  --card: 28 22% 7%;
+  --card-foreground: 39 20% 88%;
+  --popover: 29 20% 10%;
+  --popover-foreground: 39 20% 88%;
+  --control: 30 18% 14%;
+  --primary: 35 44% 66%;
+  --primary-foreground: 28 18% 9%;
+  --secondary: 35 44% 66% / 0.12;
+  --secondary-foreground: 39 20% 88%;
+  --muted: 35 44% 66% / 0.08;
+  --muted-foreground: 34 15% 63%;
+  --accent: 35 44% 66% / 0.08;
+  --accent-foreground: 39 20% 88%;
+  --border: 39 20% 88% / 0.12;
+  --input: 39 20% 88% / 0.14;
+  --line: 39 20% 88% / 0.1;
+  --line-strong: 39 20% 88% / 0.2;
+  --ring: 35 44% 66%;
+}
+
+@theme inline {
+  --color-background: hsl(var(--background));
+  --color-foreground: hsl(var(--foreground));
+  --color-frame: hsl(var(--frame));
+  --color-card: hsl(var(--card));
+  --color-card-foreground: hsl(var(--card-foreground));
+  --color-popover: hsl(var(--popover));
+  --color-popover-foreground: hsl(var(--popover-foreground));
+  --color-primary: hsl(var(--primary));
+  --color-primary-foreground: hsl(var(--primary-foreground));
+  --color-secondary: hsl(var(--secondary));
+  --color-secondary-foreground: hsl(var(--secondary-foreground));
+  --color-muted: hsl(var(--muted));
+  --color-muted-foreground: hsl(var(--muted-foreground));
+  --color-accent: hsl(var(--accent));
+  --color-accent-foreground: hsl(var(--accent-foreground));
+  --color-destructive: hsl(var(--destructive));
+  --color-destructive-foreground: hsl(var(--destructive-foreground));
+  --color-border: hsl(var(--border));
+  --color-input: hsl(var(--input));
+  --color-ring: hsl(var(--ring));
+  --color-success: hsl(var(--success));
+  --color-success-foreground: hsl(var(--success-foreground));
+  --color-warning: hsl(var(--warning));
+  --color-warning-foreground: hsl(var(--warning-foreground));
+  --color-attn: hsl(var(--attn));
+  --color-warm-accent: hsl(var(--warm-accent));
+  --color-strong: hsl(var(--strong));
+  --color-control: hsl(var(--control));
+  --color-line: hsl(var(--line));
+  --color-label: hsl(var(--label));
+  --color-success-tint: hsl(var(--success-tint));
+  --color-success-border: hsl(var(--success-border));
+  --color-attn-tint: hsl(var(--attn-tint));
+  --color-attn-border: hsl(var(--attn-border));
+  --color-destructive-tint: hsl(var(--destructive-tint));
+  --color-destructive-border: hsl(var(--destructive-border));
+  --color-faint: hsl(var(--faint));
+  --color-head: hsl(var(--head));
+  --color-active: hsl(var(--active));
+  --color-line-strong: hsl(var(--line-strong));
+  --color-veil: var(--veil);
+  /* The radius ladder (design.md): sm 4px leaves, md 6px buttons and chips,
+     lg 8px fields and single objects, pop 10px menus and popovers, xl 12px
+     the panel, dialogs and drawers. */
+  --radius-lg: var(--radius);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-pop: calc(var(--radius) + 2px);
+  --radius-xl: calc(var(--radius) + 4px);
+  /* shadow-raised (controls, single objects), shadow-raised-hover, and
+     shadow-float (every floating layer). Tailwind's own shadow-sm..2xl stay
+     banned by check:guards. */
+  --shadow-raised: var(--sh);
+  --shadow-raised-hover: var(--sh-h);
+  --shadow-float: var(--sh-pop);
+  --shadow-panel: var(--sh-panel);
+  --shadow-card: var(--sh-card);
+  --shadow-drawer: var(--sh-drawer);
+  --font-sans: var(--font-body);
+  --font-mono: var(--font-geist-mono), monospace;
+  --font-serif: var(--font-display);
+}
+
+* {
+  border-color: hsl(var(--border));
+}
+
+/* Stil v3 fields and raised controls: the control surface with the
+   hairline lift instead of a border. Focus keeps the hairline and adds a
+   soft blue halo; an invalid field gets a red hairline. Used by Input,
+   Textarea, SelectTrigger, ToolbarSearch and the pickers (FIELD_CLASS in
+   components/ui/field-classes.ts), so every field reads the same. */
+@utility field-surface {
+  border-width: 0;
+  background-color: hsl(var(--control));
+  box-shadow: var(--sh);
+}
+@utility field-focus {
+  box-shadow: 0 0 0 1px hsl(var(--ring)), 0 0 0 4px rgb(21 94 239 / 0.12);
+}
+@utility field-invalid {
+  box-shadow: 0 0 0 1px color-mix(in srgb, hsl(var(--destructive)) 55%, transparent);
+}
+@utility field-disabled {
+  background-color: hsl(var(--muted));
+  box-shadow: inset 0 0 0 1px hsl(var(--line));
+  color: hsl(var(--faint));
+}
+
+/* Hairline dividers (Stil v3): half a CSS pixel, one device pixel on a
+   retina screen, in the --line tone. Lists, tables, settings rows, report
+   sections and dialog footers divide with these; totals use the strong
+   variant. A 1px border-border stays for the outline of a single object. */
+@utility border-hairline {
+  border-style: solid;
+  border-width: 1px;
+  border-color: hsl(var(--line));
+}
+@utility border-b-hairline {
+  border-bottom-style: solid;
+  border-bottom-width: 1px;
+  border-bottom-color: hsl(var(--line));
+}
+@utility border-t-hairline {
+  border-top-style: solid;
+  border-top-width: 1px;
+  border-top-color: hsl(var(--line));
+}
+@utility border-l-hairline {
+  border-left-style: solid;
+  border-left-width: 1px;
+  border-left-color: hsl(var(--line));
+}
+@utility border-r-hairline {
+  border-right-style: solid;
+  border-right-width: 1px;
+  border-right-color: hsl(var(--line));
+}
+@utility border-t-total {
+  border-top-style: solid;
+  border-top-width: 1px;
+  border-top-color: hsl(var(--line-strong));
+}
+@utility border-b-total {
+  border-bottom-style: solid;
+  border-bottom-width: 1px;
+  border-bottom-color: hsl(var(--line-strong));
+}
+
+/* Stil v3 base text: Inter 13/20, the body and row size; anything without
+   its own text-* class reads at it. */
+body {
+  background-color: hsl(var(--background));
+  color: hsl(var(--foreground));
+  font-family: var(--font-body);
+  font-size: 0.875rem;
+  line-height: 1.3125rem;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* ── Touch / mobile-web behavior ──
+   Hover styling is already safe: Tailwind 4 gates every hover: variant
+   behind @media (hover: hover), so no stuck-hover rules are needed here. */
+
+/* Kill the gray/blue tap flash (inherited property, one declaration covers all) */
+html {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Stop pull-to-refresh from hijacking list scrolling and stop inner scrollers
+   from chaining into the document. `contain`, not `none`: none would also kill
+   iOS rubber-banding, which should stay. */
+html,
+body {
+  overscroll-behavior-y: contain;
+}
+
+/* Remove the double-tap-to-zoom wait on interactive elements so taps commit
+   immediately; pinch zoom and panning are unaffected. */
+a,
+button,
+label,
+summary,
+input,
+select,
+textarea,
+[role="button"] {
+  touch-action: manipulation;
+}
+
+/* Long-press on a button must not enter text selection */
+button,
+summary,
+[role="button"] {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* iOS Safari zooms into any focused field whose font-size is under 16px.
+   Touch-primary devices get a 16px floor; desktop keeps text-sm form fields.
+   Unlayered on purpose so it also beats layered text-[13px]-style utilities
+   on bespoke inputs. */
+@media (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+  select,
+  textarea {
+    font-size: max(16px, 1em);
+  }
+}
+
+/* Headline numbers - Hedvig Letters Serif (Stil v3: the serif is for the
+   big amounts only, 24/28/32px; every title is Inter). Hedvig ships weight
+   400 only; never pair it with font-medium. */
+.font-display {
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-optical-sizing: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Layered so utility classes (e.g. text-muted-foreground on a pane title)
+   can override: unlayered element rules would beat Tailwind's layered
+   utilities. Titles are Inter 500 with a hair of negative tracking; the
+   title primitives (PageHeader, CardTitle, DialogTitle, SlideOver) set the
+   strong ink, and a bare heading inherits its parent's colour. */
+@layer base {
+  h1, h2, h3 {
+    font-family: var(--font-body);
+    font-weight: 600;
+    letter-spacing: 0;
+  }
+}
+
+/* Number styling - tabular for alignment */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Text balance for better line wrapping on descriptions */
+.text-balance {
+  text-wrap: balance;
+}
+
+/* Main content padding: clears the bottom nav (--bottom-nav-h) plus 1rem on
+   mobile; the panel resets it from md. */
+.safe-area-main-padding {
+  padding-bottom: calc(var(--bottom-nav-h) + 1rem);
+}
+
+/* Side padding that keeps clear of a notch: viewport-fit=cover (app/layout.tsx)
+   lets the page draw under it, and a notched phone held sideways is wider
+   than md, so it shows the rail and the panel, the rail under the notch on
+   one side and the page's right edge on the other. The dashboard frame pads
+   by the side insets, and so do the bottom nav and its menu sheet, which are
+   fixed and outside it. The insets are 0 in portrait and on a computer, where
+   nothing moves. */
+.safe-area-x-padding {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+/* Markdown (.prose) in dark mode: the typography plugin's palette is a fixed
+   light-theme gray, so headings, inline code and kbd were near-black on the
+   dark panel and rules came out bright. Map it to the theme tokens; light mode
+   keeps the plugin's own palette. */
+.dark .prose {
+  --tw-prose-body: hsl(var(--foreground));
+  --tw-prose-headings: hsl(var(--foreground));
+  --tw-prose-lead: hsl(var(--muted-foreground));
+  --tw-prose-links: hsl(var(--foreground));
+  --tw-prose-bold: hsl(var(--foreground));
+  --tw-prose-counters: hsl(var(--muted-foreground));
+  --tw-prose-bullets: hsl(var(--muted-foreground));
+  --tw-prose-hr: hsl(var(--border));
+  --tw-prose-quotes: hsl(var(--foreground));
+  --tw-prose-quote-borders: hsl(var(--border));
+  --tw-prose-captions: hsl(var(--muted-foreground));
+  --tw-prose-kbd: hsl(var(--foreground));
+  --tw-prose-code: hsl(var(--foreground));
+  --tw-prose-th-borders: hsl(var(--border));
+  --tw-prose-td-borders: hsl(var(--border));
+}
+
+/* Animation Keyframes */
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes slideUp {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes gentlePulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.6; }
+}
+
+/* Three-dot "typing" indicator used by the agent chat pre-token bubble.
+   Each dot rides the same wave but with staggered animation-delay so the
+   bounce reads left-to-right. */
+@keyframes typingDot {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.35; }
+  30% { transform: translateY(-3px); opacity: 1; }
+}
+
+.animate-typing-dot {
+  animation: typingDot 1.1s ease-in-out infinite;
+}
+
+/* Marching-ants dashed border used by the import entity selector. */
+@keyframes marchingAnts {
+  to { stroke-dashoffset: -14; }
+}
+
+.animate-marching-ants {
+  animation: marchingAnts 1.2s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-typing-dot {
+    animation: gentlePulse 1.6s ease-in-out infinite;
+    transform: none;
+  }
+  .animate-marching-ants {
+    animation: none;
+  }
+}
+
+/* ─────────────────────────────────────────────────────────────────────────
+ * Enter/exit animation utilities (animate-in / animate-out vocabulary).
+ * The codebase uses the shadcn/tailwindcss-animate classes but no animate
+ * plugin was ever installed, so Tailwind v4 silently dropped them all:
+ * every popover, dialog and slide-over appeared instantly. These implement
+ * the exact subset in use, plugin-free. The duration and ease utilities
+ * compose via Tailwind v4's --tw-duration and --tw-ease variables; the
+ * global prefers-reduced-motion block collapses them like everything else.
+ * ───────────────────────────────────────────────────────────────────────── */
+@keyframes accEnter {
+  from {
+    opacity: var(--tw-enter-opacity, 1);
+    transform: translate3d(var(--tw-enter-translate-x, 0), var(--tw-enter-translate-y, 0), 0)
+      scale3d(var(--tw-enter-scale, 1), var(--tw-enter-scale, 1), 1);
+  }
+}
+@keyframes accExit {
+  to {
+    opacity: var(--tw-exit-opacity, 1);
+    transform: translate3d(var(--tw-exit-translate-x, 0), var(--tw-exit-translate-y, 0), 0)
+      scale3d(var(--tw-exit-scale, 1), var(--tw-exit-scale, 1), 1);
+  }
+}
+@utility animate-in {
+  animation-name: accEnter;
+  animation-duration: var(--tw-duration, 150ms);
+  animation-timing-function: var(--tw-ease, cubic-bezier(0.32, 0.72, 0, 1));
+  animation-fill-mode: both;
+}
+@utility animate-out {
+  animation-name: accExit;
+  animation-duration: var(--tw-duration, 150ms);
+  animation-timing-function: var(--tw-ease, cubic-bezier(0.32, 0.72, 0, 1));
+  animation-fill-mode: both;
+}
+@utility fade-in { --tw-enter-opacity: 0; }
+@utility fade-in-0 { --tw-enter-opacity: 0; }
+@utility fade-out { --tw-exit-opacity: 0; }
+@utility fade-out-0 { --tw-exit-opacity: 0; }
+@utility zoom-in-95 { --tw-enter-scale: 0.95; }
+@utility zoom-out-95 { --tw-exit-scale: 0.95; }
+@utility zoom-in-98 { --tw-enter-scale: 0.98; }
+@utility zoom-out-98 { --tw-exit-scale: 0.98; }
+@utility slide-in-from-top { --tw-enter-translate-y: -100%; }
+@utility slide-in-from-top-1 { --tw-enter-translate-y: -0.25rem; }
+@utility slide-in-from-top-2 { --tw-enter-translate-y: -0.5rem; }
+@utility slide-in-from-top-full { --tw-enter-translate-y: -100%; }
+@utility slide-in-from-bottom { --tw-enter-translate-y: 100%; }
+@utility slide-in-from-bottom-1 { --tw-enter-translate-y: 0.25rem; }
+@utility slide-in-from-bottom-2 { --tw-enter-translate-y: 0.5rem; }
+@utility slide-in-from-left { --tw-enter-translate-x: -100%; }
+@utility slide-in-from-left-1 { --tw-enter-translate-x: -0.25rem; }
+@utility slide-in-from-left-2 { --tw-enter-translate-x: -0.5rem; }
+@utility slide-in-from-right { --tw-enter-translate-x: 100%; }
+@utility slide-in-from-right-1 { --tw-enter-translate-x: 0.25rem; }
+@utility slide-in-from-right-2 { --tw-enter-translate-x: 0.5rem; }
+@utility slide-in-from-right-full { --tw-enter-translate-x: 100%; }
+@utility slide-out-to-top { --tw-exit-translate-y: -100%; }
+@utility slide-out-to-bottom { --tw-exit-translate-y: 100%; }
+@utility slide-out-to-left { --tw-exit-translate-x: -100%; }
+@utility slide-out-to-right { --tw-exit-translate-x: 100%; }
+@utility slide-out-to-right-full { --tw-exit-translate-x: 100%; }
+
+/* Staggered entrance animation (convention 11). This is the standard content
+   entry on every migrated page, so its budget matters more than any single
+   surface: 300ms per item on the emphasized curve, in 40ms steps.
+   It used to be 500ms per item in 80ms steps, which put the 10th row at
+   1220ms, and it only defined delays for children 1-10, so on any list longer
+   than ten rows children 11+ inherited delay 0 and arrived BEFORE the middle
+   of the list.
+   The cap is on the delay, never on the animation: `backwards` holds a child
+   at opacity 0 until its delay elapses, so excluding rows 11+ from the
+   animation (nth-child(-n+10)) would paint them at full opacity while rows
+   1-10 were still invisible. Rows carrying data-no-stagger opt out entirely,
+   for the case of a foldout <tr> that runs its own transition inside a
+   staggered tbody and would otherwise animate twice.
+   The fill is `backwards`, never `both`: once the entrance ends nothing of it
+   applies. A `both` fill keeps the finished filter and transform applied for
+   good, and Safari on an iPad left a staggered child (a table row, a section
+   on Hem) faded and blurred mid-entrance after the ones around it had
+   settled. It also overrode a child's own opacity with the filled 100%. */
+.stagger-enter > *:not([data-no-stagger]) {
+  animation: rise var(--duration-base) var(--ease-emphasized) backwards;
+}
+.stagger-enter > *:nth-child(1) { animation-delay: 0ms; }
+.stagger-enter > *:nth-child(2) { animation-delay: 30ms; }
+.stagger-enter > *:nth-child(3) { animation-delay: 60ms; }
+.stagger-enter > *:nth-child(4) { animation-delay: 90ms; }
+.stagger-enter > *:nth-child(5) { animation-delay: 120ms; }
+.stagger-enter > *:nth-child(6) { animation-delay: 150ms; }
+.stagger-enter > *:nth-child(7) { animation-delay: 180ms; }
+.stagger-enter > *:nth-child(8) { animation-delay: 210ms; }
+.stagger-enter > *:nth-child(9) { animation-delay: 240ms; }
+.stagger-enter > *:nth-child(n+10) { animation-delay: 270ms; }
+
+/* Table rows enter with opacity alone. Safari gives an animated <tr> a layer
+   of its own while the table paints the collapsed hairlines between rows, and
+   with filter and transform on the row an iPad showed a stray line on the
+   hairline above a row stuck mid-entrance. Longhands only, so the duration,
+   the `backwards` fill and the nth-child delays above still apply. */
+.stagger-enter > tr:not([data-no-stagger]) {
+  animation-name: rise-row;
+}
+@keyframes rise-row {
+  from {
+    opacity: 0;
+  }
+}
+
+/* Stil v3 entry: 3px rise with a 2px blur that clears, so content settles
+   instead of sliding. */
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+    filter: blur(2px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+    filter: none;
+  }
+}
+
+/* The four named motions (product decision 2026-10-29): press scale (the
+   Button and chip primitives, active:scale-[0.97] over duration-100), fold
+   away (.row-exit below), check draw and the rolling counter (RollingCount).
+   Nothing else moves.
+
+   Check draw: an <svg> check whose path carries pathLength="1" draws itself
+   once, after the confirmation chip has landed (DoneChip). */
+@keyframes check-draw {
+  to { stroke-dashoffset: 0; }
+}
+.check-draw path {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: check-draw var(--duration-base) var(--ease-emphasized) 150ms forwards;
+}
+/* `backwards` for the reason given at .stagger-enter: the finished entrance
+   must not stay applied. */
+.animate-rise {
+  animation: rise var(--duration-base) var(--ease-emphasized) backwards;
+}
+
+/* Skeletons (Stil v3): a slow shimmer of the warm wash. LateReveal holds a
+   skeleton back for 300ms so a fast load never flashes it. Reduced motion
+   gets a still bar (the global rule below stops the animation). */
+@keyframes shimmer {
+  from { background-position: 100% 0; }
+  to { background-position: -100% 0; }
+}
+.skeleton-shimmer {
+  background: linear-gradient(90deg, hsl(var(--muted)) 0%, hsl(var(--secondary)) 50%, hsl(var(--muted)) 100%);
+  background-size: 200% 100%;
+  animation: shimmer 1.4s linear infinite;
+}
+@keyframes late {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.animate-late {
+  animation: late 200ms ease-out 300ms both;
+}
+
+/* Rolling counter: each digit is a column of 0-9 that slides to its value
+   (RollingCount). The column moves by whole em steps, so the digit lands on
+   the baseline at any font size. */
+.roll-digit {
+  display: inline-block;
+  height: 1.15em;
+  overflow: hidden;
+  line-height: 1.15em;
+  vertical-align: bottom;
+}
+.roll-digit > span {
+  display: block;
+  transition: transform var(--duration-base) var(--ease-emphasized);
+}
+
+/* Dates in lists and tables (YYYY-MM-DD): proportional figures, so the
+   hyphens do not float in wide tabular gaps. */
+.date-figures {
+  font-variant-numeric: proportional-nums;
+  white-space: nowrap;
+}
+
+/* Quiet settle for a freshly committed row (invoice editor line entry): a
+   brief beige wash that fades to transparent, confirming where the row
+   landed without moving anything. The global reduced-motion rule above
+   collapses it to an instant no-op. */
+@keyframes row-settle {
+  from { background-color: hsl(var(--secondary)); }
+  to { background-color: transparent; }
+}
+.row-settle {
+  animation: row-settle 0.6s ease-out both;
+}
+
+/* Row exit (booking/ignore/delete in dry-table lists). The page keeps the
+   row rendered for a 350ms window (see finishBooking on /transactions) and
+   marks it .row-exit; the row fades fast, then the space closes by
+   transitioning the cell paddings/line metrics to zero. Table rows cannot
+   animate height directly, so fixed-height cell content (action pill,
+   badges) carries .row-collapsible: a numeric max-height at rest, so the
+   transition to 0 interpolates instead of snapping. The stagger-enter
+   animation on the same row has long finished and no longer applies to it.
+   All timings stay inside the 350ms removal window.
+   pointer-events only guards the pointer: the exiting row also carries the
+   `inert` attribute (set by the row components) so keyboard focus and
+   activation are blocked during the window too. */
+.row-exit {
+  pointer-events: none;
+}
+.row-exit > td {
+  opacity: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  line-height: 0;
+  font-size: 0;
+  border-bottom-width: 0;
+  transition:
+    opacity 160ms var(--ease-out),
+    padding-top 240ms var(--ease-emphasized) 60ms,
+    padding-bottom 240ms var(--ease-emphasized) 60ms,
+    line-height 240ms var(--ease-emphasized) 60ms,
+    font-size 240ms var(--ease-emphasized) 60ms,
+    border-bottom-width 240ms var(--ease-emphasized) 60ms;
+}
+.row-collapsible {
+  /* Numeric rest value so the exit transition has something to interpolate
+     from; comfortably above the tallest row content (h-7 action pill). */
+  max-height: 2.5rem;
+}
+.row-exit .row-collapsible {
+  max-height: 0;
+  overflow: hidden;
+  transform: translateX(0.5rem);
+  transition:
+    max-height 240ms var(--ease-emphasized) 60ms,
+    transform 240ms var(--ease-out);
+}
+/* Reduced motion: the row is removed instantly; the delayed state cleanup
+   in the page is invisible. */
+@media (prefers-reduced-motion: reduce) {
+  .row-exit {
+    display: none;
+  }
+}
+
+/* Utility animations */
+.animate-fade-in {
+  animation: fadeIn var(--duration-base) var(--ease-out);
+}
+
+.animate-slide-up {
+  animation: slideUp var(--duration-base) var(--ease-emphasized);
+}
+
+
+/* Chrome/Safari autofill repaints the field in a browser-chosen blue/yellow
+   that ignores the theme. Painting an inset shadow in the input's own surface
+   color over it keeps autofilled fields inside the achromatic palette; the
+   text and caret colors follow the foreground token. */
+input:-webkit-autofill,
+input:-webkit-autofill:hover,
+input:-webkit-autofill:focus {
+  -webkit-box-shadow: 0 0 0 1000px hsl(var(--card)) inset;
+  -webkit-text-fill-color: hsl(var(--foreground));
+  caret-color: hsl(var(--foreground));
+}
+
+/* Overlay-style scrollbars: invisible at rest, revealed only while the
+   container is actually scrolling. ScrollbarReveal (mounted in the root
+   layout) toggles .is-scrolling on the scrolled element; the thumb fades
+   back out when scrolling stops. The gutter is reserved either way, so
+   revealing never shifts layout. */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 3px;
+}
+
+.is-scrolling::-webkit-scrollbar-thumb {
+  background: hsl(var(--muted-foreground) / 0.25);
+}
+
+@supports (scrollbar-color: auto) {
+  /* Layered: the universal transition must not beat Tailwind's layered
+     transition-* utilities (unlayered rules win over layers regardless of
+     specificity: this silently killed every width/margin/color transition
+     in the app). scrollbar-color still animates via the base default. */
+  @layer base {
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: transparent transparent;
+      transition: scrollbar-color 300ms ease-out;
+    }
+  }
+  .is-scrolling {
+    scrollbar-color: hsl(var(--muted-foreground) / 0.3) transparent;
+  }
+}
+
+/* Hover-reveal fallback for touch: coarse pointers have no hover, so the
+   controls that desktop reveals on hover (row checkboxes, chevrons, quiet
+   row actions) stay visible. Targets exactly the opacity-0 +
+   group-hover:opacity-100 pairing and nothing else. */
+@media (pointer: coarse) {
+  .group .opacity-0.group-hover\:opacity-100 {
+    opacity: 1;
+  }
+}
+
+/* Always-visible thumb for modal scroll containers (DialogContent,
+   SlideOverBody): inside an overlay the scrollbar is the only cue that
+   content continues below the fold, so the at-rest auto-hide would read
+   as "the dialog is cut off". */
+.scrollbar-visible::-webkit-scrollbar-thumb {
+  background: hsl(var(--muted-foreground) / 0.25);
+}
+@supports (scrollbar-color: auto) {
+  .scrollbar-visible {
+    scrollbar-color: hsl(var(--muted-foreground) / 0.3) transparent;
+  }
+}
+
+/* Hide scrollbar utility */
+.scrollbar-hide {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.scrollbar-hide::-webkit-scrollbar {
+  display: none;
+}
+
+/* Hide number input spinners */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  -moz-appearance: textfield;
+}
+
+/* Selection color */
+::selection {
+  background: hsl(var(--primary) / 0.15);
+  color: hsl(var(--foreground));
+}
+
+.dark ::selection {
+  background: hsl(var(--primary) / 0.3);
+  color: hsl(var(--foreground));
+}
+
+/* Respect reduced motion preference */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  .stagger-enter > * {
+    animation: none;
+    opacity: 1;
+  }
+  .check-draw path {
+    stroke-dashoffset: 0;
+  }
+}
+
+/* Brief sage settle tint on tolkning-filled fields (supplier-invoice
+   dokument-först flow): the field flashes softly as the extraction lands and
+   fades back to its normal surface. Runs once per class application; the
+   global prefers-reduced-motion block collapses the animation, so reduced
+   motion sees the filled value with no flash. */
+@keyframes prefill-settle {
+  0% { background-color: hsl(var(--success) / 0.16); }
+  100% { background-color: transparent; }
+}
+.prefill-settle {
+  animation: prefill-settle 0.9s ease-out both;
+}
+
+/* Dashboard top bar (product decision 2026-09-07, PR #2390; Stil v3
+   2026-10-29). The PageHeader keeps its markup and becomes the panel's 48px
+   top bar: sticky, full width, 13px/500 title, help and primary action on
+   the same line, description hidden (it lives behind the "?" popover). The
+   bar is frosted material (72% of the panel + blur) with no hard divider:
+   content scrolls visibly under it. Reduced transparency gets the solid
+   panel. The negative margins undo MainContainer's padding (pt-4,
+   px-4/md:px-6), so keep the two in step. Unlayered on purpose: these rules
+   must beat the Tailwind utilities PageHeader and the hand-rolled headers
+   carry. */
+.page-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  flex-direction: row;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 4rem;
+  margin: -1rem -1rem 1.5rem;
+  padding: 0 1rem;
+  background: hsl(var(--background));
+  border-bottom: 1px solid hsl(var(--border));
+}
+@media (prefers-reduced-transparency: reduce) {
+  .page-header {
+    background: hsl(var(--background));
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+@media (min-width: 768px) {
+  .page-header {
+    margin-left: -1.5rem;
+    margin-right: -1.5rem;
+    padding-left: 1.5rem;
+    padding-right: 1.5rem;
+  }
+}
+/* A lone title (no action for this user) stays on the left. */
+.page-header > :last-child:not(:first-child) {
+  margin-left: auto;
+}
+.page-header-lead {
+  min-width: 0;
+}
+.page-header-title {
+  font-family: var(--font-body);
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 600;
+  letter-spacing: 0;
+  white-space: nowrap;
+  color: hsl(var(--strong));
+}
+/* A field label above a picker (PERIOD, DIMENSION) makes a toolbar two rows
+   tall; the pickers' own values say what they are, in the top bar and in a
+   page's filter row alike. */
+.field-label {
+  display: none;
+}
+.page-header-desc {
+  display: none;
+}
+/* A detail page's facts line (counterparty, dates, org number) stays in the
+   bar, inline after the title, instead of vanishing like a description. */
+.page-header-lead:has(.page-header-meta) {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+.page-header-meta {
+  margin: 0;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 20px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.page-header-meta > * {
+  display: inline;
+}
+.page-header-action {
+  width: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+.page-header-action > * {
+  width: auto;
+}
+/* On a phone the top bar is one row: the title (truncating), the page's one
+   primary action and, when the other actions do not fit, a "more" button
+   that lists them (PageHeaderActions marks what it folds). The way back is a
+   chevron (PageHeaderParent). From md up nothing here applies. */
+@media (max-width: 767.98px) {
+  .page-header {
+    flex-wrap: nowrap;
+  }
+  .page-header > :first-child:not(:last-child) {
+    flex: 1 1 0%;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .page-header > :first-child:not(:last-child) > .flex {
+    min-width: 0;
+    flex-wrap: nowrap;
+  }
+  .page-header-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  /* What follows the title (a status, a badge) gives way before the title
+     does; the "?" help keeps its size. */
+  .page-header > :first-child:not(:last-child) > .flex > .page-header-title ~ :not(button) {
+    flex-shrink: 9999;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  /* The facts line gives way before the title does. */
+  .page-header-lead:has(.page-header-meta) > :first-child {
+    flex: 0 1 auto;
+  }
+  .page-header-meta {
+    flex: 1 1 0%;
+  }
+  .page-header > :last-child:not(:first-child) {
+    flex-shrink: 0;
+    flex-wrap: nowrap;
+  }
+  [data-topbar-folded=""],
+  [data-topbar-gone],
+  [data-topbar-measuring] [data-topbar-more] {
+    display: none !important;
+  }
+  /* A status that draws nothing (a posted voucher's) takes no gap in the
+     line under the bar. */
+  .page-header-below > :empty {
+    display: none;
+  }
+  /* A facts line that is also written under the bar leaves the bar. */
+  .page-header-meta[data-below] {
+    display: none;
+  }
+  /* Before the slot has measured itself (the server's markup, until the page
+     hydrates) a bar with a primary shows only that, so nothing is squeezed
+     for a moment; the slot then folds or restores the rest. */
+  [data-topbar-actions]:not([data-topbar-ready]):has([class*="bg-primary"])
+    :is(button, a):not([class*="bg-primary"]):not([aria-haspopup]):not([role="combobox"]):not([data-topbar-keep]) {
+    display: none;
+  }
+  /* The "more" button those actions fold into comes with the measure: its
+     place (32px, 40px on touch, and the gap) is kept from the first paint,
+     so the primary does not move left as someone reaches for it. A page
+     with a "more" menu of its own already shows it. */
+  [data-topbar-actions]:not([data-topbar-ready]):has([class*="bg-primary"]):has(
+      :is(button, a):not([class*="bg-primary"]):not([aria-haspopup]):not([role="combobox"]):not([data-topbar-keep])
+    ):not(:has([data-topbar-overflow-host])) {
+    padding-inline-end: 2.5rem;
+  }
+  @media (pointer: coarse) {
+    [data-topbar-actions]:not([data-topbar-ready]):has([class*="bg-primary"]):has(
+        :is(button, a):not([class*="bg-primary"]):not([aria-haspopup]):not([role="combobox"]):not([data-topbar-keep])
+      ):not(:has([data-topbar-overflow-host])) {
+      padding-inline-end: 3rem;
+    }
+  }
+  /* Two or more actions and no primary: all of them may fold, so they are
+     shown once the slot has measured itself. Shown before it they stood there
+     for a moment and then jumped into "more". */
+  [data-topbar-actions]:not([data-topbar-ready]):not(:has([class*="bg-primary"])):has(
+      :is(button, a) ~ :is(button, a)
+    ) {
+    visibility: hidden;
+  }
+  /* Last resort, when the title would have no room at all: the primary shows
+     its symbol only. The label stays in the markup, so it is still the
+     button's name. */
+  [data-topbar-compact] {
+    font-size: 0 !important;
+    gap: 0 !important;
+  }
+  /* A folded menu button: unseen at the bar's end, where its menu opens. */
+  [data-topbar-actions] {
+    position: relative;
+  }
+  [data-topbar-folded="anchor"] {
+    position: absolute !important;
+    top: 0;
+    right: 0;
+    width: 2rem !important;
+    height: 100%;
+    min-width: 0;
+    padding: 0;
+    overflow: hidden;
+    visibility: hidden;
+    pointer-events: none;
+  }
+}
+
+/* A visually hidden label sits at its static position, which inside a
+   horizontally scrolled table can lie far past the panel's edge and widen the
+   page on a phone. Pinned to its containing block's corner it stays hidden
+   and out of the way; a focusable one (skip link) leaves sr-only on focus. */
+.sr-only {
+  left: 0;
+  top: 0;
+}
+
+/* Print (crm#1203). A dashboard page prints as a document: the panel's
+   content on plain paper at the full page width, without the chrome around
+   it. Defined once here for every dashboard page instead of per page.
+
+   Scoped to pages that render the page panel (#main-content): standalone
+   documents (the årsredovisning, payslips, invoice previews) keep their own
+   print rules. Structural on purpose: whatever sits beside the panel in the
+   frame (sidebar, mobile nav, banners, the command palette) or beside the
+   shell at body level (the assistant and its button, toasts, open popovers,
+   the deploy prompt) is chrome, including chrome added later. Unlayered like
+   the top bar rules above, so they beat the panel's Tailwind utilities.
+
+   A page whose period or company lives in a top bar picker states it on
+   paper with ReportPrintHeader (components/reports). */
+@media print {
+  body:has(#main-content) > :not(:has(#main-content)),
+  :has(> #main-content) > :not(#main-content),
+  body :has(#main-content) > :not(#main-content):not(:has(#main-content)) {
+    display: none !important;
+  }
+
+  /* The frame: no warm backdrop, and no viewport-tall minimum, which can
+     push a blank page out after a short printout. */
+  body:has(#main-content),
+  :has(> #main-content) {
+    min-height: 0;
+    background: none;
+  }
+
+  /* The V7 shell wraps the panel in more than one frame (the icon rail sits
+     beside the frame that holds the area sidebar and the panel). Every frame
+     around the panel lets go of the screen: no viewport height, no clipping,
+     no card margin, border or backdrop. */
+  body :has(#main-content) {
+    display: block;
+    height: auto;
+    min-height: 0;
+    margin: 0;
+    overflow: visible;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+  }
+
+  /* The panel stops being a floating, self-scrolling card: no frame margin
+     or offset for the sidebar and assistant, no clipping to the viewport
+     height (which cut the printout at one screen), no border. */
+  #main-content {
+    margin: 0;
+    padding: 0;
+    height: auto;
+    min-height: 0;
+    overflow: visible;
+    border: 0;
+    border-radius: 0;
+  }
+
+  /* MainContainer's padding: the printer's page margin is the margin. */
+  #main-content > div {
+    padding: 0;
+  }
+
+  /* The top bar becomes the document heading: static, no bar styling, the
+     title in the display face. Its controls (help "?", pickers, actions) do
+     nothing on paper. */
+  .page-header {
+    position: static;
+    min-height: 0;
+    margin: 0 0 1rem;
+    padding: 0;
+    border: 0;
+    background: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .page-header-title {
+    font-size: 20px;
+    line-height: 28px;
+  }
+  .page-header-action,
+  .page-header-lead button {
+    display: none;
+  }
+}
+
+/* Content cards and list tables (levelpartner.ai app look): a list table
+   sits in a white card with the one card shadow, a #F9FAFB header row in
+   12px/600 sentence case and 13px/600 body cells. Applies to every table
+   that is the only child of its scroll wrapper on the page panel. */
+main div:has(> table) {
+  background: hsl(var(--card));
+  border-radius: 8px;
+  margin-inline: 0;
+  box-shadow: var(--sh-card);
+}
+main div:has(> table) > table > thead th {
+  background: hsl(var(--head));
+  height: 38px;
+  font-size: 12px;
+  font-weight: 600;
+  color: hsl(var(--label));
+  padding: 10px 16px;
+  border-bottom: 1px solid hsl(var(--border));
+  text-transform: none;
+  letter-spacing: 0;
+}
+main div:has(> table) > table > thead th:first-child { border-top-left-radius: 8px; }
+main div:has(> table) > table > thead th:last-child { border-top-right-radius: 8px; }
+main div:has(> table) > table > tbody td {
+  padding-inline: 16px;
+  font-size: 13px;
+  font-weight: 600;
+  color: hsl(var(--foreground));
+  border-bottom-color: hsl(var(--border));
+}
+main div:has(> table) > table > tbody > tr:hover > td { background: hsl(var(--head)); }
+main div:has(> table) > table > tbody > tr:last-child > td { border-bottom: 0; }
+
+/* No uppercase or tracked labels anywhere (sentence case only). */
+.uppercase { text-transform: none; }
+.tracking-wider, .tracking-widest, .tracking-wide, .tracking-tight { letter-spacing: 0; }
+
+/* Embedded in a host app's frame (html[data-embed], set in the root layout):
+   the host draws the main menu, the top bar and the logo, so the icon rail
+   and the phone tab bar go; the area menu and the page stay, with 16px
+   around the content. */
+html[data-embed] nav[data-shell-rail],
+html[data-embed] nav[data-mobile-nav] {
+  display: none;
+}
+html[data-embed] {
+  --rail-w: 0px;
+  --bottom-nav-h: 0px;
+}
+html[data-embed] [data-shell-panel] {
+  box-shadow: none;
+}

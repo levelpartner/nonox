@@ -1,0 +1,347 @@
+import { describe, it, expect } from 'vitest'
+import {
+  computeAssetNoteFigures,
+  noteAsset,
+  type PostedScheduleRow,
+  type PeriodLike,
+  type TransitionSplitOpening,
+} from '../asset-note-figures'
+import type { Asset, AssetComponent } from '@/types'
+
+const FP2023: PeriodLike = { id: 'fp2023', period_start: '2023-01-01', period_end: '2023-12-31' }
+const FP2024: PeriodLike = { id: 'fp2024', period_start: '2024-01-01', period_end: '2024-12-31' }
+const FP2025: PeriodLike = { id: 'fp2025', period_start: '2025-01-01', period_end: '2025-12-31' }
+const ALL_PERIODS = [FP2023, FP2024, FP2025]
+
+function makeAsset(overrides: Partial<Asset> = {}): Asset {
+  return {
+    id: 'asset-1',
+    user_id: 'user-1',
+    company_id: 'company-1',
+    name: 'Testinventarie',
+    category: 'equipment',
+    acquisition_date: '2024-01-01',
+    acquisition_cost: 146_000,
+    salvage_value: 0,
+    useful_life_months: 60,
+    depreciation_method: 'linear',
+    bas_asset_account: '1220',
+    bas_accumulated_account: '1229',
+    bas_expense_account: '7832',
+    restvarde_target: null,
+    disposed_at: null,
+    disposed_proceeds: null,
+    disposed_proceeds_vat: 0,
+    disposed_vat_treatment: null,
+    jamkning_amount: 0,
+    jamkning_remaining_months: null,
+    jamkning_total_months: null,
+    jamkning_original_input_vat: null,
+    k3_components: null,
+    notes: null,
+    created_at: '2024-01-01T00:00:00Z',
+    updated_at: '2024-01-01T00:00:00Z',
+    ...overrides,
+  } as Asset
+}
+
+function posted(
+  assetId: string,
+  periodId: string,
+  amount: number | string,
+): PostedScheduleRow {
+  return {
+    asset_id: assetId,
+    fiscal_period_id: periodId,
+    planned_depreciation: amount,
+    journal_entry_id: `je-${assetId}-${periodId}`,
+  }
+}
+
+function figuresFor(
+  asset: Asset,
+  schedules: PostedScheduleRow[],
+  periods: PeriodLike[] = ALL_PERIODS,
+  currentPeriodId = 'fp2025',
+) {
+  const map = computeAssetNoteFigures({
+    assets: [asset],
+    postedSchedules: schedules,
+    fiscalPeriods: periods,
+    currentPeriodId,
+  })
+  return map.get(asset.id)
+}
+
+describe('computeAssetNoteFigures', () => {
+  it('uses posted schedule amounts verbatim (regression: 20 kr note drift)', () => {
+    // 146,000 kr over 60 months books round(146000 * 12/60) = 29,200/year.
+    // The old theoretical formula (base * 365 / (60 * 30.4375)) gave 29,180:
+    // the exact 20 kr inconsistency reported against the ledger-driven RR/BR.
+    const asset = makeAsset()
+    const f = figuresFor(asset, [
+      posted('asset-1', 'fp2024', 29_200),
+      posted('asset-1', 'fp2025', 29_200),
+    ])
+    expect(f).toEqual({ ibAck: 29_200, aretsAvskrivning: 29_200, avgaendeAck: 0 })
+  })
+
+  it('falls back to the booking engine for the current year when nothing is posted', () => {
+    const asset = makeAsset()
+    const f = figuresFor(asset, [posted('asset-1', 'fp2024', 29_200)])
+    // Engine full-year linear: round(146000 * 12/60) = 29,200, not 29,180.
+    expect(f).toEqual({ ibAck: 29_200, aretsAvskrivning: 29_200, avgaendeAck: 0 })
+  })
+
+  it('iterates synthetic prior years through the engine for pre-onboarding assets', () => {
+    // Acquired 2023-01-01 but only the current fiscal period exists in the
+    // DB and nothing was ever posted: two synthetic 12-month windows.
+    const asset = makeAsset({ acquisition_date: '2023-01-01' })
+    const f = figuresFor(asset, [], [FP2025])
+    expect(f).toEqual({ ibAck: 58_400, aretsAvskrivning: 29_200, avgaendeAck: 0 })
+  })
+
+  it('caps the engine-iterated fallback at the depreciable base after useful life', () => {
+    const asset = makeAsset({ acquisition_date: '2010-01-01' })
+    const f = figuresFor(asset, [], [FP2025])
+    expect(f).toEqual({ ibAck: 146_000, aretsAvskrivning: 0, avgaendeAck: 0 })
+  })
+
+  it('sums K3 component depreciation via the engine fallback', () => {
+    const asset = makeAsset({
+      acquisition_date: '2025-01-01',
+      acquisition_cost: 100_000,
+      k3_components: [
+        { name: 'Stomme', cost: 80_000, useful_life_months: 120 },
+        { name: 'Tak', cost: 20_000, useful_life_months: 60, salvage_value: 0 },
+      ],
+    })
+    const f = figuresFor(asset, [])
+    // round(80000 * 12/120) + round(20000 * 12/60) = 8,000 + 4,000
+    expect(f).toEqual({ ibAck: 0, aretsAvskrivning: 12_000, avgaendeAck: 0 })
+  })
+
+  it('ignores draft schedules (journal_entry_id null) everywhere', () => {
+    const asset = makeAsset()
+    const drafts: PostedScheduleRow[] = [
+      { asset_id: 'asset-1', fiscal_period_id: 'fp2024', planned_depreciation: 999, journal_entry_id: null },
+      { asset_id: 'asset-1', fiscal_period_id: 'fp2025', planned_depreciation: 999, journal_entry_id: null },
+    ]
+    const f = figuresFor(asset, drafts)
+    // Both fall back to the engine: 2024 via prior-year iteration, 2025 live.
+    expect(f).toEqual({ ibAck: 29_200, aretsAvskrivning: 29_200, avgaendeAck: 0 })
+  })
+
+  it('mirrors disposeAsset for in-period disposals: all posted rows reversed, nothing new charged', () => {
+    const asset = makeAsset({
+      acquisition_date: '2023-01-01',
+      disposed_at: '2025-06-30',
+      disposed_proceeds: 10_000,
+    })
+    const f = figuresFor(asset, [
+      posted('asset-1', 'fp2023', 29_200),
+      posted('asset-1', 'fp2024', 29_200),
+    ])
+    // disposeAsset reversed sumPostedDepreciation() = 58,400; no current-year
+    // charge was ever booked, so the note must not invent one.
+    expect(f).toEqual({ ibAck: 58_400, aretsAvskrivning: 0, avgaendeAck: 58_400 })
+  })
+
+  it('includes a posted current-year row in the disposal reversal so the asset nets to zero', () => {
+    const asset = makeAsset({
+      acquisition_date: '2023-01-01',
+      disposed_at: '2025-06-30',
+      disposed_proceeds: 10_000,
+    })
+    const f = figuresFor(asset, [
+      posted('asset-1', 'fp2023', 29_200),
+      posted('asset-1', 'fp2024', 29_200),
+      posted('asset-1', 'fp2025', 29_200),
+    ])
+    expect(f).toEqual({ ibAck: 58_400, aretsAvskrivning: 29_200, avgaendeAck: 87_600 })
+    expect(f!.ibAck + f!.aretsAvskrivning - f!.avgaendeAck).toBe(0)
+  })
+
+  it('previews engine amounts for disposals with no posted schedules at all', () => {
+    const asset = makeAsset({
+      acquisition_date: '2023-01-01',
+      disposed_at: '2025-06-30',
+      disposed_proceeds: 10_000,
+    })
+    const f = figuresFor(asset, [])
+    // Fallback ibAck = 2 full engine years = 58,400. Current year clamps at
+    // the disposal date: round(29200 * 181/365) = 14,480. The reversal takes
+    // the asset's accumulated depreciation back to zero.
+    expect(f).toEqual({ ibAck: 58_400, aretsAvskrivning: 14_480, avgaendeAck: 72_880 })
+  })
+
+  it('coerces NUMERIC string amounts from PostgREST', () => {
+    const asset = makeAsset()
+    const f = figuresFor(asset, [
+      posted('asset-1', 'fp2024', '29200.00'),
+      posted('asset-1', 'fp2025', '29200.00'),
+    ])
+    expect(f).toEqual({ ibAck: 29_200, aretsAvskrivning: 29_200, avgaendeAck: 0 })
+  })
+
+  it('omits assets disposed before the period', () => {
+    const asset = makeAsset({
+      acquisition_date: '2023-01-01',
+      disposed_at: '2024-12-31',
+      disposed_proceeds: 0,
+    })
+    const map = computeAssetNoteFigures({
+      assets: [asset],
+      postedSchedules: [],
+      fiscalPeriods: ALL_PERIODS,
+      currentPeriodId: 'fp2025',
+    })
+    expect(map.has('asset-1')).toBe(false)
+  })
+
+  describe('an asset split on components at the transition to K3 (35.18)', () => {
+    // Bought 2023-01-01 for 146 000, 29 200 a year booked under K2 in 2023
+    // and 2024. Split at the transition 2025-01-01: the 58 400 carried is in
+    // the components' openings (and the asset's projection of them), dated
+    // the day before; the 2023 and 2024 rows stay on the register.
+    const SPLIT: TransitionSplitOpening = {
+      asset_id: 'asset-1',
+      split_date: '2025-01-01',
+      original_cost: '146000.00',
+      original_opening: '0.00',
+      original_opening_date: null,
+      original_salvage: '0.00',
+    }
+    function component(id: string, cost: number, opening: number, life: number): AssetComponent {
+      return {
+        id,
+        asset_id: 'asset-1',
+        name: id,
+        cost,
+        salvage_value: 0,
+        useful_life_months: life,
+        acquisition_date: '2023-01-01',
+        depreciation_start_date: '2023-01-01',
+        opening_accumulated_depreciation: opening,
+        opening_depreciation_date: '2024-12-31',
+        derecognised_at: null,
+        sort_order: id === 'stomme' ? 0 : 1,
+        created_at: '2025-01-01T00:00:00Z',
+      } as unknown as AssetComponent
+    }
+    const splitAsset = () =>
+      makeAsset({
+        acquisition_date: '2023-01-01',
+        opening_accumulated_depreciation: 58_400,
+        opening_depreciation_date: '2024-12-31',
+        components: [component('stomme', 116_800, 46_720, 120), component('motor', 29_200, 11_680, 36)],
+        k3_components: [
+          { component_id: 'stomme', name: 'stomme', cost: 116_800, useful_life_months: 120, salvage_value: 0 },
+          { component_id: 'motor', name: 'motor', cost: 29_200, useful_life_months: 36, salvage_value: 0 },
+        ],
+      })
+    const k2Rows = [posted('asset-1', 'fp2023', 29_200), posted('asset-1', 'fp2024', 29_200)]
+
+    function splitFigures(schedules: PostedScheduleRow[], currentPeriodId: string, asset = splitAsset()) {
+      return computeAssetNoteFigures({
+        assets: [asset],
+        postedSchedules: schedules,
+        fiscalPeriods: ALL_PERIODS,
+        currentPeriodId,
+        transitionSplits: [SPLIT],
+      }).get('asset-1')
+    }
+
+    it('counts the K2 depreciation carried into the components once in the first K3 year', () => {
+      const f = splitFigures([...k2Rows, posted('asset-1', 'fp2025', 15_407)], 'fp2025')
+      // The opening holds the 58 400; the 2023 and 2024 rows are in it.
+      expect(f).toEqual({ ibAck: 58_400, aretsAvskrivning: 15_407, avgaendeAck: 0 })
+    })
+
+    it('counts the K2 depreciation once when the record of the split is gone: the rows posted on the asset as a whole are in the openings', () => {
+      // Deleting the transition voucher deletes the transition and its split
+      // row and leaves the components. The 2023 and 2024 rows carry no
+      // component split; the 2025 row, posted per component, does.
+      const row = (periodId: string, amount: number): PostedScheduleRow => ({
+        ...posted('asset-1', periodId, amount),
+        id: `schedule-${periodId}`,
+      })
+      const figures = (componentSplitScheduleIds: ReadonlySet<string>, asset: Asset = splitAsset()) =>
+        computeAssetNoteFigures({
+          assets: [asset],
+          postedSchedules: [row('fp2023', 29_200), row('fp2024', 29_200), row('fp2025', 15_407)],
+          fiscalPeriods: ALL_PERIODS,
+          currentPeriodId: 'fp2025',
+          componentSplitScheduleIds,
+        }).get('asset-1')
+      expect(figures(new Set(['schedule-fp2025']))).toEqual({ ibAck: 58_400, aretsAvskrivning: 15_407, avgaendeAck: 0 })
+      // A plain asset's rows all count, split ids or not.
+      const plain = makeAsset({ acquisition_date: '2023-01-01' })
+      expect(figures(new Set(), plain)).toEqual({ ibAck: 58_400, aretsAvskrivning: 15_407, avgaendeAck: 0 })
+    })
+
+    it('previews the first K3 year from the components when nothing is posted yet, with the carried opening only', () => {
+      const f = splitFigures(k2Rows, 'fp2025')
+      expect(f?.ibAck).toBe(58_400)
+      // round(70 080 * 12/96) + round(17 520 * 12/12) = 8 760 + 17 520
+      expect(f?.aretsAvskrivning).toBe(26_280)
+    })
+
+    it('reads a year before the transition as the plain asset it was then', () => {
+      const f = splitFigures([...k2Rows, posted('asset-1', 'fp2025', 15_407)], 'fp2024')
+      expect(f).toEqual({ ibAck: 29_200, aretsAvskrivning: 29_200, avgaendeAck: 0 })
+    })
+
+    it('keeps an imported opening from before the split for the years before it', () => {
+      const asset = splitAsset()
+      const f = computeAssetNoteFigures({
+        assets: [{ ...asset, opening_accumulated_depreciation: 68_400 }],
+        postedSchedules: k2Rows,
+        fiscalPeriods: ALL_PERIODS,
+        currentPeriodId: 'fp2024',
+        transitionSplits: [{ ...SPLIT, original_opening: '10000.00', original_opening_date: '2022-12-31' }],
+      }).get('asset-1')
+      expect(f).toEqual({ ibAck: 39_200, aretsAvskrivning: 29_200, avgaendeAck: 0 })
+    })
+
+    it('does not count a row whose period it cannot place on top of the carried opening', () => {
+      const orphan: PostedScheduleRow = { ...posted('asset-1', 'fp-unknown', 29_200) }
+      const f = splitFigures([...k2Rows, orphan, posted('asset-1', 'fp2025', 15_407)], 'fp2025')
+      expect(f).toEqual({ ibAck: 58_400, aretsAvskrivning: 15_407, avgaendeAck: 0 })
+    })
+
+    it('reads the plain asset of a year before the transition with its cost from before the split', () => {
+      // A component added after the split raised the registered cost.
+      const asset = { ...splitAsset(), acquisition_cost: 176_000, salvage_value: 0 }
+      const before = noteAsset(asset, { ...SPLIT, original_salvage: '1000.00' }, '2024-01-01')
+      expect(before).toMatchObject({
+        acquisition_cost: 146_000,
+        salvage_value: 1_000,
+        k3_components: null,
+        components: [],
+        opening_accumulated_depreciation: 0,
+        opening_depreciation_date: null,
+      })
+      expect(noteAsset(asset, SPLIT, '2025-01-01')).toBe(asset)
+      expect(noteAsset(asset, undefined, '2024-01-01')).toBe(asset)
+    })
+
+    it('reverses the opening and the K3 rows on a disposal after the transition, the K2 rows once', () => {
+      const asset = { ...splitAsset(), disposed_at: '2025-06-30', disposed_proceeds: 0 }
+      const f = splitFigures([...k2Rows, posted('asset-1', 'fp2025', 7_700)], 'fp2025', asset)
+      expect(f).toEqual({ ibAck: 58_400, aretsAvskrivning: 7_700, avgaendeAck: 66_100 })
+      expect(f!.ibAck + f!.aretsAvskrivning - f!.avgaendeAck).toBe(0)
+    })
+  })
+
+  it('throws when the current period is missing from the period list', () => {
+    expect(() =>
+      computeAssetNoteFigures({
+        assets: [makeAsset()],
+        postedSchedules: [],
+        fiscalPeriods: [FP2024],
+        currentPeriodId: 'fp2025',
+      }),
+    ).toThrow('Current fiscal period not found')
+  })
+})

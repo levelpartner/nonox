@@ -1,0 +1,31 @@
+{
+  "name": "@levelpartner/nonox",
+  "version": "0.1.1",
+  "description": "Command-line client for NoNox, Swedish bookkeeping: run every NoNox MCP tool from a terminal or an agent's shell",
+  "bin": {
+    "nonox": "bin/nonox.mjs"
+  },
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "nonox",
+    "bookkeeping",
+    "accounting",
+    "cli",
+    "mcp",
+    "agents"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/levelpartner/nonox.git",
+    "directory": "packages/nonox-cli"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "README.md"
+  ]
+}

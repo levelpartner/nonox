@@ -1,0 +1,127 @@
+import { describe, it, expect } from 'vitest'
+import {
+  aliasPatterns,
+  postgrestFilterValue,
+  hitsUntilAuto,
+  ruleCategoryAccount,
+  ruleDirection,
+  ruleOneClick,
+  ruleOrigin,
+  ruleStep,
+  ruleThen,
+  ruleWhen,
+} from '../model'
+
+describe('rules model', () => {
+  it('maps template sources to origins the user understands', () => {
+    expect(ruleOrigin('user_approved')).toBe('confirmation')
+    expect(ruleOrigin('auto_learned')).toBe('repetition')
+    expect(ruleOrigin('sie_import')).toBe('import')
+    expect(ruleOrigin('sni_default')).toBe('system')
+  })
+
+  it('reads the direction from the cash side', () => {
+    expect(ruleDirection('6540', '1930')).toBe('out')
+    expect(ruleDirection('1930', '3001')).toBe('in')
+    expect(ruleDirection('1930', '1940')).toBe('transfer')
+    expect(ruleDirection('2440', '6540')).toBe('unknown')
+  })
+
+  it('categorises to the non-cash account', () => {
+    expect(ruleCategoryAccount({ debit_account: '6540', credit_account: '1930' })).toBe('6540')
+    expect(ruleCategoryAccount({ debit_account: '1930', credit_account: '3001' })).toBe('3001')
+  })
+
+  it('builds when and then tokens', () => {
+    const row = {
+      counterparty_name: 'google cloud emea',
+      debit_account: '6540',
+      credit_account: '1930',
+      vat_treatment: 'reverse_charge' as const,
+      category: 'expense_software',
+    }
+    expect(ruleWhen(row)).toEqual([
+      { kind: 'counterparty', value: 'google cloud emea' },
+      { kind: 'direction', value: 'out' },
+    ])
+    expect(ruleThen(row)).toEqual([
+      { kind: 'account', value: '6540' },
+      { kind: 'vat', value: 'reverse_charge' },
+      { kind: 'settlement', value: '1930' },
+    ])
+  })
+
+  it('places modes on the ladder and counts clean hits to auto', () => {
+    expect(ruleStep('proposed')).toBe(0)
+    expect(ruleStep('propose')).toBe(1)
+    expect(ruleStep('paused')).toBe(1)
+    expect(ruleStep('auto')).toBe(2)
+    expect(hitsUntilAuto({ occurrence_count: 3, corrections: 0 })).toBe(2)
+    expect(hitsUntilAuto({ occurrence_count: 8, corrections: 1 })).toBe(0)
+    expect(hitsUntilAuto({ occurrence_count: 2, corrections: 3 })).toBe(6)
+  })
+
+  it('turns aliases into safe ilike patterns, deduplicated and capped', () => {
+    const patterns = aliasPatterns({
+      counterparty_name: 'google cloud emea',
+      counterparty_aliases: ['GOOGLE CLOUD EMEA', 'google*cloud,(emea)', 'g', 'Google Cloud EMEA Ltd'],
+    })
+    // ilike is case-insensitive, so the first spelling of each alias survives as written.
+    expect(patterns).toEqual(['google cloud emea', 'Google Cloud EMEA Ltd'])
+    expect(patterns.every((p) => !/[(),*%]/.test(p))).toBe(true)
+  })
+})
+
+describe('postgrestFilterValue', () => {
+  it('quotes the value so reserved characters read as text', () => {
+    expect(postgrestFilterValue('%booking.com%')).toBe('"%booking.com%"')
+    expect(postgrestFilterValue('%Nunnan (Bageriet), Visby%')).toBe('"%Nunnan (Bageriet), Visby%"')
+  })
+
+  it('escapes quotes and backslashes inside the value', () => {
+    expect(postgrestFilterValue('a"b')).toBe('"a\\"b"')
+    expect(postgrestFilterValue('a\\b')).toBe('"a\\\\b"')
+  })
+})
+
+describe('ruleOneClick: the Ett klick column (nonox#130)', () => {
+  const ON = { enabled: true }
+  const rule = { mode: 'propose' as const, occurrence_count: 5, source: 'user_approved' as const, always_review: false, debit_account: '5410', credit_account: '1930' }
+
+  it('says yes for a confirmed rule booked the same way three times or more', () => {
+    expect(ruleOneClick(rule, ON)).toEqual({ kind: 'yes' })
+    expect(ruleOneClick({ ...rule, occurrence_count: 3 }, ON)).toEqual({ kind: 'yes' })
+  })
+
+  it('counts the hits still needed, never zero', () => {
+    expect(ruleOneClick({ ...rule, occurrence_count: 1 }, ON)).toEqual({ kind: 'hits', remaining: 2 })
+    expect(ruleOneClick({ ...rule, occurrence_count: 2 }, ON)).toEqual({ kind: 'hits', remaining: 1 })
+  })
+
+  it('says why not, in the order the decision asks: company, rule, import, ladder', () => {
+    expect(ruleOneClick({ ...rule, always_review: true }, { enabled: false })).toEqual({ kind: 'company_off' })
+    expect(ruleOneClick({ ...rule, always_review: true, source: 'sie_import' }, ON)).toEqual({ kind: 'always_review' })
+    expect(ruleOneClick({ ...rule, occurrence_count: 140, source: 'sie_import' }, ON)).toEqual({ kind: 'import' })
+    expect(ruleOneClick({ ...rule, mode: 'paused' }, ON)).toEqual({ kind: 'paused' })
+    expect(ruleOneClick({ ...rule, mode: 'proposed' }, ON)).toEqual({ kind: 'proposed' })
+  })
+
+  it('says no for a rule whose moms is unknown, however often it was booked', () => {
+    expect(ruleOneClick({ ...rule, vat_treatment: 'unknown' }, ON)).toEqual({ kind: 'vat_unknown' })
+    expect(ruleOneClick({ ...rule, mode: 'auto', occurrence_count: 40, vat_treatment: 'unknown' }, ON)).toEqual({ kind: 'vat_unknown' })
+    expect(ruleOneClick({ ...rule, vat_treatment: 'standard_25' }, ON)).toEqual({ kind: 'yes' })
+  })
+
+  it('a pair learned from the invoices themselves is always reviewed on their payment', () => {
+    const invoiced = { ...rule, credit_account: '2440' }
+    expect(ruleOneClick(invoiced, ON)).toEqual({ kind: 'always_review' })
+    expect(ruleOneClick({ ...invoiced, mode: 'auto' }, ON)).toEqual({ kind: 'always_review' })
+    expect(ruleOneClick({ ...invoiced, source: 'sie_import' }, ON)).toEqual({ kind: 'always_review' })
+    expect(ruleOneClick(invoiced, { enabled: false })).toEqual({ kind: 'company_off' })
+  })
+
+  it('agrees with the 3 the transactions page books after, not the 5 the old help text said', () => {
+    // A confirmed rule seen three times books with one click; the autopilot's five is another step.
+    expect(ruleOneClick({ ...rule, occurrence_count: 3 }, ON).kind).toBe('yes')
+  })
+})

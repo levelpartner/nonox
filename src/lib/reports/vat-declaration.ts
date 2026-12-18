@@ -1,0 +1,1327 @@
+import type { SupabaseClient } from '@supabase/supabase-js'
+import type {
+  HelarsmomsDecisions,
+  VatDeclaration,
+  VatDeclarationRutor,
+  VatPeriodType,
+  VatRevenueAccountWithoutRuta,
+  VatAccountWithoutRuta,
+} from '@/types'
+import { multiplyOre, roundOre } from '@/lib/money'
+import { isRevenueAccountReadByNumber, VAT_ACCOUNT_TABLE } from '@/lib/vat/moms-box-mapping'
+import { fetchAllRows } from '@/lib/supabase/fetch-all'
+import type { VatCheckAccountTotals } from './vat-declaration-checks'
+import { rcBasisTotalsByRate } from './vat-filing-gate'
+import {
+  fetchDynamicVatAccounts,
+  revenueAccountNeedsVatCode,
+  type DynamicVatAccounts,
+} from './vat-revenue-accounts'
+import { createLogger } from '@/lib/logger'
+import { codedRefusal } from '@/lib/errors/refusal'
+import { calculatePeriodDates, fiscalPeriodForVatYear } from './period-dates'
+import { buildFiledAmounts } from './vat-manual-filing'
+import { todayIsoStockholm } from '@/lib/dates/iso'
+import { isInterimBalanceAccount } from '@/lib/bookkeeping/accruals/account-suggestions'
+import { readVatDecisions, redovisningsperiodOf, yearAfterDecidedPeriods } from './vat-skatteverket-decisions'
+
+const log = createLogger('reports/vat-declaration')
+
+// Calendar period bounds are shared with periodisk sammanställning; re-exported
+// because callers have always imported them from here.
+export { calculatePeriodDates }
+// The kontoplan half of revenueAccountsWithoutRuta, kept where the account
+// classification is so the import wizard can read it without this module.
+export { revenueAccountNeedsVatCode }
+
+/**
+ * Calculate VAT declaration (Momsdeklaration) for a given period.
+ *
+ * Reads directly from the general ledger: sums posted journal entry lines
+ * on 26xx (VAT) and 3xxx (revenue) accounts for the period. This makes the
+ * momsdeklaration a pure projection from the double-entry bookkeeping ledger.
+ *
+ * The accounting method (accrual vs cash) is already reflected in when
+ * journal entries were created by the entry generators, so no separate
+ * filtering logic is needed here.
+ */
+
+/**
+ * Account-to-ruta mapping for the Swedish momsdeklaration (SKV 4700): the
+ * declared rows of VAT_ACCOUNT_TABLE (lib/vat/moms-box-mapping.ts, where the
+ * accounts and their rutor are listed and explained), keyed by ruta field.
+ *
+ * Pure ledger projection: every Ruta on the SKV 4700 form maps to one or more
+ * BAS account balances aggregated over the period. Reverse-charge purchase
+ * bases are read from the cost account the journal entry posted to (debit
+ * balance), not from supplier classification. The company's OWN class 3
+ * accounts marked with a moms-sats join ruta 05 on top of this fixed list: see
+ * fetchDynamicRuta05Accounts (#1261).
+ */
+export const ACCOUNT_RUTA: Readonly<Record<string, { box: keyof VatDeclarationRutor; side: 'credit' | 'debit' }>> =
+  Object.fromEntries(
+    Object.entries(VAT_ACCOUNT_TABLE)
+      .filter(([, row]) => row.declared !== false)
+      .map(([account, row]) => [account, { box: `ruta${row.box}` as keyof VatDeclarationRutor, side: row.side }]),
+  )
+
+/**
+ * The fixed BAS accounts that define a momsdeklaration line, and with it the
+ * settlement SHAPE detector passed as `p_ruta_accounts` to both
+ * get_vat_declaration_totals and get_vat_ruta_source_lines. Exported so the
+ * ruta drill-down route detects shape from the same list the figure does; a
+ * second copy is what let the two disagree.
+ */
+export const VAT_ACCOUNTS = Object.keys(ACCOUNT_RUTA)
+
+/**
+ * 26xx output VAT accounts feeding rutor 10/11/12, 30/31/32 and 60/61/62.
+ * Derived from ACCOUNT_RUTA so the KPI vatLiability widget reads the same
+ * accounts as the momsdeklaration.
+ */
+export const VAT_OUTPUT_ACCOUNTS = Object.entries(ACCOUNT_RUTA)
+  .filter(([account, mapping]) => account.startsWith('26') && mapping.side === 'credit')
+  .map(([account]) => account)
+
+/** Input VAT accounts feeding ruta 48 (2640-2649 series). */
+export const VAT_INPUT_ACCOUNTS = Object.entries(ACCOUNT_RUTA)
+  .filter(([, mapping]) => mapping.box === 'ruta48')
+  .map(([account]) => account)
+
+/**
+ * The reverse-charge INPUT VAT accounts the momsdeklaration completeness check
+ * compares rutor 30-32 against: 2645 (beräknad ingående moms på förvärv från
+ * utlandet, EU and non-EU) and 2647 (ingående moms, omvänd betalningsskyldighet
+ * i Sverige). The other five ruta 48 accounts are not reverse charge and stay
+ * out, 2649 (blandad verksamhet) above all: counting it would reintroduce the
+ * aggregation the sharpened check exists to remove.
+ *
+ * Mirrors RC_INPUT_ACCOUNTS in ./vat-declaration-checks, which keeps its copy
+ * private. The two lists are pinned together behaviourally in
+ * __tests__/vat-declaration.test.ts: it feeds the projected pair and a full
+ * totals map carrying a balance on every OTHER ruta 48 account to
+ * runVatDeclarationChecks and asserts identical findings, so widening the list
+ * on one side without the other fails there.
+ */
+export const RC_INPUT_VAT_ACCOUNTS = ['2645', '2647'] as const
+
+/**
+ * Resolve the start/end dates for a VAT period.
+ *
+ * Monthly and quarterly VAT periods are always calendar months/quarters
+ * (kalendermånad / kalenderkvartal per SFL 26 kap), so they use the plain
+ * calendar calculation.
+ *
+ * Annual VAT (helårsmoms), however, is reported per *räkenskapsår* (the
+ * beskattningsår), not per calendar year (SFL 26 kap 10-11 §§). A räkenskapsår
+ * can be extended or shortened (up to 18 months for a first/changed year per
+ * BFL 3 kap 3 §), so a calendar Jan-Dec span would silently drop part of an
+ * extended year (e.g. a first year 2025-07-03 → 2026-12-31). When the caller
+ * supplies the fiscal period we therefore use its actual bounds, and otherwise
+ * the recorded räkenskapsår that ends in `year`, the year that names the
+ * period (the deadline calendar's recorded years, fiscalYearsEndingIn).
+ *
+ * When the company has recorded räkenskapsår and none ends in `year`, there is
+ * no helårsmoms period `year`, and this refuses (VAT_REPORT_FISCAL_YEAR_NOT_FOUND,
+ * naming the years that exist) instead of computing January to December: an
+ * extended first year starting mid-year once got a period over the calendar
+ * year it started in, which the next year's declaration then counted again.
+ * Only a company with no räkenskapsår recorded at all still gets the calendar
+ * year: it has no verifikat (each one belongs to a fiscal period), so the
+ * figures are zero whatever the range.
+ *
+ * A helårsmoms period starts later than its räkenskapsår when Skatteverket's
+ * decisions show the year was declared in shorter periods up to a switch
+ * (placeYearByDecisions below): every reader of the period, the declaration
+ * and the momsredovisning first, then gets the same months.
+ *
+ * `source` names the branch that answered, so a caller that puts the range on
+ * the wire can tell a resolved räkenskapsår from that calendar year.
+ */
+export type VatPeriodSource = 'fiscal_period' | 'calendar' | 'calendar_fallback'
+
+/** A VAT period's dates, which branch produced them, and for helårsmoms how decisions placed them. */
+export interface ResolvedVatPeriod {
+  start: string
+  end: string
+  source: VatPeriodSource
+  /** Set when Skatteverket decided an earlier period of the räkenskapsår on its own (HelarsmomsDecisions). */
+  helarsmomsDecisions?: HelarsmomsDecisions
+}
+
+/** The refusal for a helårsmoms year no recorded räkenskapsår ends in. */
+function noFiscalYearEndsIn(
+  year: number,
+  recorded: readonly { period_start: string; period_end: string }[],
+): Error {
+  const named = recorded
+    .map((fy) => `${fy.period_start}..${fy.period_end} (year ${fy.period_end.slice(0, 4)})`)
+    .join(', ')
+  return codedRefusal(
+    'VAT_REPORT_FISCAL_YEAR_NOT_FOUND',
+    `No räkenskapsår ends in ${year}, so there is no helårsmoms period ${year}: helårsmoms is declared per ` +
+      `räkenskapsår (SFL 26 kap. 10-11 §§) and named by the year it ends. The company's räkenskapsår: ${named}.`,
+    {
+      description:
+        'Pass year = the year one of the company\'s räkenskapsår ends (period_type yearly, period 1). ' +
+        'nonox_list_fiscal_periods lists them.',
+      tool: 'nonox_list_fiscal_periods',
+    },
+  )
+}
+
+export async function resolvePeriodDates(
+  supabase: SupabaseClient,
+  companyId: string,
+  periodType: VatPeriodType,
+  year: number,
+  period: number,
+  fiscalPeriodId?: string
+): Promise<ResolvedVatPeriod> {
+  if (periodType === 'yearly') {
+    if (fiscalPeriodId) {
+      const { data: fp } = await supabase
+        .from('fiscal_periods')
+        .select('period_start, period_end')
+        .eq('id', fiscalPeriodId)
+        .eq('company_id', companyId)
+        .maybeSingle()
+      if (fp?.period_start && fp?.period_end) {
+        return placeYearByDecisions(supabase, companyId, fp)
+      }
+    }
+    // No fiscal period given (or not one of the company's): the räkenskapsår
+    // ending in `year`, never an assumed calendar FY. Helårsmoms is filed per
+    // räkenskapsår (SFL 26 kap 10-11 §§), so for a broken or extended year the
+    // calendar-year assumption would put both the redovisningsperiod and the
+    // figures on the wrong period. For calendar-FY companies this is Jan-Dec
+    // of `year`. The year the picker names (fiscalPeriodForVatYear); one that
+    // has not started only when nothing else ends in `year`.
+    const { data: years, error: yearsError } = await supabase
+      .from('fiscal_periods')
+      .select('period_start, period_end')
+      .eq('company_id', companyId)
+      .order('period_start', { ascending: true })
+    if (yearsError) throw new Error(`fiscal_periods read failed: ${yearsError.message}`)
+    const recorded = (years ?? []) as { period_start: string; period_end: string }[]
+    const candidates = recorded
+      .filter((fy) => fy.period_end?.startsWith(`${year}-`))
+      .sort((a, b) => (a.period_end < b.period_end ? 1 : a.period_end > b.period_end ? -1 : 0))
+    const fp = fiscalPeriodForVatYear(candidates, year, todayIsoStockholm()) ?? candidates[0]
+    if (fp?.period_start && fp?.period_end) {
+      return placeYearByDecisions(supabase, companyId, fp)
+    }
+    if (recorded.length > 0) throw noFiscalYearEndsIn(year, recorded)
+  }
+  return {
+    ...calculatePeriodDates(periodType, year, period),
+    // Monthly and quarterly ARE calendar periods by law; only the yearly
+    // branch landing here means the company has no räkenskapsår recorded.
+    source: periodType === 'yearly' ? 'calendar_fallback' : 'calendar',
+  }
+}
+
+/**
+ * A helårsmoms period over its räkenskapsår, or over the months after the
+ * last period Skatteverket decided on its own inside it.
+ *
+ * A change of redovisningsperiod to a beskattningsår applies after the end of
+ * the beskattningsår in which Skatteverket was told (SFL 26 kap. 16 §), so a
+ * company that moves from kvartalsmoms to helårsmoms declares that
+ * räkenskapsår in quarters and the period ending with it covers only the
+ * months after the last one. The books cannot tell that year from a
+ * helårsmoms year; the decisions the Skatteverket connection stored can
+ * (lib/reports/vat-skatteverket-decisions.ts). Over the whole räkenskapsår the
+ * period counted the quarters already declared a second time.
+ *
+ * The period starts after the last separately decided period only when
+ * Skatteverket's decision for the period ending with the räkenskapsår equals
+ * the books' net as filed for the months after it: that amount is what shows
+ * the decision covered those months and not the year. Otherwise, or with no
+ * such decision stored, the period stays the whole räkenskapsår and
+ * `helarsmomsDecisions` says why, for the Moms page and the agent report. A
+ * year without a separately decided period is untouched.
+ */
+async function placeYearByDecisions(
+  supabase: SupabaseClient,
+  companyId: string,
+  year: { period_start: string; period_end: string },
+): Promise<ResolvedVatPeriod> {
+  const whole: ResolvedVatPeriod = { start: year.period_start, end: year.period_end, source: 'fiscal_period' }
+  const decisions = await readVatDecisions(
+    supabase, companyId, redovisningsperiodOf(year.period_start), redovisningsperiodOf(year.period_end),
+  )
+  const placed = yearAfterDecidedPeriods(year, decisions)
+  if (!placed) return whole
+  let remainderNet: number | null = null
+  if (placed.yearEndDecidedNet !== null) {
+    const ledger = await loadVatDeclarationLedger(supabase, companyId, placed.remainderStart, year.period_end)
+    remainderNet = buildFiledAmounts(ledger.rutor).net
+  }
+  const applied = remainderNet !== null && remainderNet === placed.yearEndDecidedNet
+  return {
+    ...whole,
+    start: applied ? placed.remainderStart : year.period_start,
+    helarsmomsDecisions: { applied, fiscalYearStart: year.period_start, ...placed, remainderNet },
+  }
+}
+
+/**
+ * Accounts a momsredovisning settles the period's net against: 2650
+ * (Redovisningskonto för moms, att betala) and 1650 (Momsfordran, att återfå).
+ * Mirrors VAT_SETTLEMENT_ACCOUNT/VAT_REFUND_ACCOUNT in vat-settlement.ts,
+ * which imports from this module and therefore cannot be imported here.
+ */
+export const VAT_SETTLEMENT_NET_ACCOUNTS = ['2650', '1650']
+
+/**
+ * BAS 26xx, the moms accounts: what the SQL's tax-account shape reads as VAT
+ * (vat_account_pattern '26%' in get_vat_declaration_totals). A momsredovisning
+ * clears these; 2650 among them is the net it settles to.
+ */
+export function isMomsAccount(account: string): boolean {
+  return account.startsWith('26')
+}
+
+/**
+ * How a verifikat kept out of the rutor was recognised as a momsredovisning,
+ * as the MCP VAT report labels it:
+ *   - `tagged`: source_type 'vat_settlement';
+ *   - `net_account_shape`: a declaration account AND a 2650/1650 line, not
+ *     a sale or a purchase with a same-side 2650/1650 line;
+ *   - `tax_account_shape`: a pure 26xx / skattekonto (/ 3740) verifikat;
+ *   - `moms_clearing_shape`: a pure 26xx (/ 3740) verifikat that clears
+ *     output VAT in debit against input VAT in credit, a momsredovisning
+ *     that nets to zero (a storno the other way round).
+ * The classification itself is get_vat_declaration_totals' (migration
+ * 20260920182259, shapes in vat_declaration_special_entries, newest in
+ * 20261130120000); no TypeScript copy decides a posted verifikat. The one
+ * restatement, momsredovisningShapeOfLines in lib/vat/voucher-vat-impact.ts, answers
+ * for a voucher not posted yet (the staged create_voucher preview, crm#1447):
+ * a change to the shapes in SQL changes it too.
+ */
+export type MomsredovisningDetection = 'tagged' | 'net_account_shape' | 'tax_account_shape' | 'moms_clearing_shape'
+
+/** A momsredovisning entry detected by shape rather than source_type. */
+export interface VatSettlementShapedEntry {
+  id: string
+  status: string
+  entry_date: string
+  source_type: string | null
+  voucher_series: string | null
+  voucher_number: number | null
+}
+
+export interface VatAccountTotals {
+  totals: Map<string, { debit: number; credit: number }>
+  /**
+   * Untagged momsredovisning entries found in the period, by either shape
+   * (manual vouchers, SIE-imported settlements, stornos of a settlement, VAT
+   * moved straight against the skattekonto). Already excluded from `totals`;
+   * surfaced so the settlement proposal can warn and gate.
+   */
+  settlementShapedEntries: VatSettlementShapedEntry[]
+  /**
+   * Posted/reversed entry counts per source_type for the whole period,
+   * INCLUDING tagged vat_settlement entries (they never match the
+   * invoice/transaction buckets, and the metadata scan always counted them).
+   * Comes back in the same RPC round trip so the declaration metadata no
+   * longer needs its own paginated entry scan.
+   */
+  sourceTypeCounts: Record<string, number>
+  /**
+   * The opening balances this period's declaration counts (crm#1333): an IB
+   * dated inside the period with nothing of the period before it in the
+   * books. The SQL decides; the momsredovisning matcher reads it
+   * (carriedIntoPeriod). Empty when the deployed function predates the key.
+   */
+  countedOpeningBalances: CountedOpeningBalance[]
+}
+
+/** An opening balance a period's declaration counts. */
+export interface CountedOpeningBalance {
+  id: string
+  status: string
+  entry_date: string
+}
+
+/** Wire shape of the get_vat_declaration_totals RPC jsonb payload. */
+interface VatTotalsRpcPayload {
+  totals: Array<{ account_number: string; debit: number; credit: number }>
+  settlement_shaped_entries: VatSettlementShapedEntry[]
+  source_type_counts: Record<string, number>
+  counted_opening_balances?: CountedOpeningBalance[]
+}
+
+/**
+ * Fetch and aggregate debit/credit totals per VAT-relevant account
+ * (ACCOUNT_RUTA) for a period. Shared by the declaration calculation, the
+ * settlement proposal (lib/reports/vat-settlement.ts) and the MCP VAT report
+ * and close check, so none of them can disagree on which ledger lines count.
+ * Never re-derive this from a journal scan: a second definition is how the
+ * MCP report came to count the bokslutsverifikat (crm#1139).
+ *
+ * The period's posted closing entry (fiscal_periods.closing_entry_id) is
+ * excluded: it moves the class 3-8 balances to equity (2099/2010), which is no
+ * sale or purchase, and counting it zeroes ruta 05 and rutor 20-24 once a year
+ * is closed.
+ *
+ * Momsredovisning entries are excluded. They are bookkeeping about the
+ * declaration, not VAT-bearing business activity; including them would zero
+ * out the rutor the moment the settlement is booked, turning the report, its
+ * exports, and a later Skatteverket submission into an empty declaration
+ * (#984). Intent is not recorded on manual and imported verifikat, so beyond
+ * the tag it is inferred from shape. Four detection paths, all in the SQL:
+ *
+ *   - tagged: source_type 'vat_settlement' (the app's own settlement flow),
+ *     filtered in the query;
+ *   - net-account shape: an entry with at least one line on a declaration
+ *     account (ACCOUNT_RUTA) and at least one on 2650/1650. This catches
+ *     settlements booked before the tagged flow existed, manual vouchers,
+ *     SIE-imported settlements, and storno reversals of a settlement
+ *     (source_type 'storno', which would otherwise re-inflate the rutor after
+ *     annullera). Deliberately broad on amounts: every arithmetic narrowing
+ *     tried against production broke real settlements, so none is compared.
+ *     One kind is left to the rutor: a sale or a purchase with a 2650/1650
+ *     line next to it, read from the sides. No declaration-account line
+ *     stands against a 2650/1650 line (a momsredovisning moves balances
+ *     between them, one in debit and the other in credit) and a declaration
+ *     line is a sales or purchase base outside 26xx. Only 26xx lines next to
+ *     a same-side 2650/1650 line move VAT balances and keep the shape;
+ *   - tax-account shape (#2805): an entry with a 26xx declaration account and
+ *     a skattekonto line (1630), no 2650/1650 line,
+ *     and NOTHING else but 26xx and 3740. VAT settled, refunded or reassessed
+ *     straight against 1630 is a movement between a VAT account and the
+ *     skattekonto, not a sale or a purchase. Purity is what keeps business
+ *     verifikat in: 1630 D / 3980 K (a bidrag) and 5410 D / 2641 D / 1630 K
+ *     still count.
+ *   - moms clearing shape: no 2650/1650 or skattekonto line,
+ *     nothing but 26xx and 3740, and an output VAT line in debit against an
+ *     input VAT line in credit. A period whose output VAT equals its input
+ *     VAT is settled without a 2650 amount, and the SIE import drops the zero
+ *     2650 line the source system wrote. The direction keeps business
+ *     verifikat in: reverse-charge or import VAT booked on its own (2645 D /
+ *     2614 K) charges VAT and still counts. A storno is read the other way
+ *     round, so the annulled pair stays out together.
+ *
+ * Opening balances (crm#1333). For a company that keeps books, VAT belongs
+ * to the period in which it is booked or should have been booked under god
+ * redovisningssed (ML 2023:200 7 kap. 14 § output, 31 § input; SFL 26 kap.
+ * 5 § 2 st., 10-11 §§). An IB dated on the period's first day carries only
+ * earlier periods, so it never counts. One dated inside the period counts
+ * only when the books hold no other verifikat of the period before it (a
+ * migration mid-period: the IB is the only carrier of those days' VAT); with
+ * them in the books (the year-end roll-forward into a räkenskapsår starting
+ * mid-period, an import that brought them) it would count them twice. A
+ * storno or rättelse follows the IB at the root of its reverses_id /
+ * correction_of_id chain, and a counted chain stays out of the shapes, so a
+ * corrected IB nets to nothing instead of its storno passing for a
+ * momsredovisning.
+ *
+ * The shapes cannot tell a settlement from a business verifikat with a
+ * declaration-account line against 2650 (a supplier invoice with input VAT
+ * booked against 2650, say), or from a purchase whose only declaration line
+ * is 26xx next to a same-side 2650/1650 line. No rule separates that tail; it
+ * has the explicit per-entry override (vat_momsredovisning_marks).
+ *
+ * Periodiseringar on customer invoices (crm#1919): the totals of a revenue
+ * account hold the sale an invoice deferred to 29xx or accrued on 17xx on
+ * the invoice's date, and the months of its schedules net to nothing. See
+ * fetchInvoiceDeferralShares.
+ */
+export async function fetchVatAccountTotals(
+  supabase: SupabaseClient,
+  companyId: string,
+  start: string,
+  end: string,
+  dynamicRuta05Accounts: string[] = []
+): Promise<VatAccountTotals> {
+  // Aggregation, settlement-shape detection, and source_type counts all
+  // happen in one SQL pass (get_vat_declaration_totals). The previous
+  // implementation paged every entry + line for the period through PostgREST
+  // and reduced in JS: dozens of round trips for a busy quarter. The account
+  // lists are parameters so ACCOUNT_RUTA stays the single source of truth.
+  //
+  // The company's own ruta 05 accounts join p_accounts (they must be summed)
+  // but deliberately NOT p_ruta_accounts. That second list is the settlement
+  // SHAPE detector: an entry with a line on it plus a line on 2650/1650 (or,
+  // for its 26xx members, a pure movement against the skattekonto) is
+  // classified a momsredovisning and dropped from the totals entirely. A
+  // voucher booked 3013 D / 2650 K (a company moving moms straight off its
+  // revenue account) would then vanish from its own declaration. The fixed
+  // ACCOUNT_RUTA list is what defines settlement shape; user accounts widen
+  // what is measured, never what counts as a momsredovisning.
+  const { data, error } = await supabase.rpc('get_vat_declaration_totals', {
+    p_company_id: companyId,
+    p_start: start,
+    p_end: end,
+    p_accounts: [...VAT_ACCOUNTS, ...VAT_SETTLEMENT_NET_ACCOUNTS, ...dynamicRuta05Accounts],
+    p_ruta_accounts: VAT_ACCOUNTS,
+    p_net_accounts: VAT_SETTLEMENT_NET_ACCOUNTS,
+  })
+  if (error) {
+    throw new Error(`get_vat_declaration_totals failed: ${error.message}`)
+  }
+
+  const payload = (data ?? {}) as Partial<VatTotalsRpcPayload>
+  const totals = new Map<string, { debit: number; credit: number }>()
+  for (const row of payload.totals ?? []) {
+    totals.set(row.account_number, {
+      debit: Number(row.debit) || 0,
+      credit: Number(row.credit) || 0,
+    })
+  }
+
+  return {
+    totals,
+    settlementShapedEntries: payload.settlement_shaped_entries ?? [],
+    sourceTypeCounts: payload.source_type_counts ?? {},
+    countedOpeningBalances: payload.counted_opening_balances ?? [],
+  }
+}
+
+/**
+ * Per verifikat, the revenue accounts its interim lines read as, and at which
+ * part: `share` of its 29xx lines, `accrued_share` of its 17xx lines (none
+ * when absent: a database before 20261122200000 answers 29xx parts only).
+ */
+export type InvoiceDeferralShares = ReadonlyMap<
+  string,
+  ReadonlyArray<{ target_account: string; share: number; accrued_share?: number }>
+>
+
+/**
+ * Which verifikat's interim lines the momsdeklaration reads as a sale, and on
+ * which revenue account (crm#1919). A periodiserad invoice line credits an
+ * interim account instead of its revenue account, with its whole moms on
+ * 26xx the same day: 29xx for a förutbetald intäkt, which the schedule
+ * releases to the revenue account in the months after, and 17xx for an
+ * upplupen intäkt, whose months before the invoice credited the revenue
+ * account already; neither month carries moms. The beskattningsunderlag is
+ * the ersättning (ML 2023:200 8 kap. 2 §) and ruta 05 is the underlag of the
+ * moms in rutorna 10 to 12, so the sale is reported in the period that
+ * carries its moms: the invoice's (7 kap. 14 §, the invoice date under
+ * faktureringsmetoden).
+ *
+ * The SQL decides (vat_invoice_deferral_shares, migrations 20261122140000
+ * and 20261122200000), for a periodisering whose line carries Swedish moms:
+ * every interim line of the invoice's verifikat and its kreditfaktura (at the
+ * invoice's parts), of each month of its schedules (whole, on its schedule's
+ * revenue account), of the months of a manual periodisering spread out of
+ * what a rättelse added to the invoice's lines of the plan's interim class
+ * (up to that part) and of every storno and rättelse down from any of them
+ * is read as the sale, with its own sign. So a month (Dr 29xx or 17xx / Cr
+ * the revenue account) nets to nothing, and a rättelse that moves the
+ * periodisering to another account of its class still reads it. The parts
+ * are per interim class, each taken of what the invoice booked on that
+ * class, so a rättelse of one row of an invoice that both defers and accrues
+ * moves only that row's sale; a month's part reads its lines of both.
+ * The figure and the drill-down apply it in SQL; a fold over one verifikat's
+ * own lines (the changes to a filed period) reads it here and applies it with
+ * readDeferredSaleLines.
+ *
+ * A database that has not run the migration yet (the deploy window) has no
+ * such function: no verifikat reads that way there, so the answer is empty.
+ * One that has run 20261122140000 only answers no accrued_share: its 17xx
+ * lines read as they always did.
+ */
+export async function fetchInvoiceDeferralShares(
+  supabase: SupabaseClient,
+  companyId: string,
+): Promise<InvoiceDeferralShares> {
+  type ShareRow = {
+    journal_entry_id: string
+    target_account: string
+    share: number | string
+    accrued_share?: number | string | null
+  }
+  let rows: ShareRow[]
+  try {
+    // Paged in a total order: the answer covers the company's whole history,
+    // and PostgREST cuts an unpaged one at 1000 rows.
+    rows = await fetchAllRows<ShareRow>(({ from, to }) =>
+      supabase
+        .rpc('vat_invoice_deferral_shares', { p_company_id: companyId })
+        .order('journal_entry_id')
+        .order('target_account')
+        .range(from, to),
+    )
+  } catch (err) {
+    const code = (err as { code?: unknown }).code
+    if (code === 'PGRST202' || code === '42883') {
+      log.warn('vat_invoice_deferral_shares is not deployed yet: no deferred sale is read', { companyId })
+      return new Map()
+    }
+    throw new Error(`vat_invoice_deferral_shares failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+  const shares = new Map<string, Array<{ target_account: string; share: number; accrued_share: number }>>()
+  for (const row of rows) {
+    const ofEntry = shares.get(row.journal_entry_id) ?? []
+    ofEntry.push({
+      target_account: row.target_account,
+      share: Number(row.share),
+      accrued_share: Number(row.accrued_share ?? 0),
+    })
+    shares.set(row.journal_entry_id, ofEntry)
+  }
+  return shares
+}
+
+/**
+ * One verifikat's lines as the momsdeklaration reads them: on a verifikat the
+ * SQL reads as booking a deferred or accrued sale (fetchInvoiceDeferralShares),
+ * every interim line (isInterimBalanceAccount: the SQL's ^(17|29)[0-9]{2}$)
+ * adds that sale on each revenue account at the part of its class, `share`
+ * for a 29xx line and `accrued_share` for a 17xx line, rounded to öre per
+ * line and part as the SQL's round(amount * share, 2) rounds it
+ * (multiplyOre). The interim line itself stays; it reaches no ruta.
+ */
+export function readDeferredSaleLines(
+  entryId: string,
+  lines: ReadonlyArray<{ account_number: string; debit_amount: number; credit_amount: number }>,
+  shares: InvoiceDeferralShares,
+): Array<{ account_number: string; debit_amount: number; credit_amount: number }> {
+  const read = [...lines]
+  const ofEntry = shares.get(entryId)
+  if (!ofEntry) return read
+  for (const line of lines) {
+    if (!isInterimBalanceAccount(line.account_number)) continue
+    const accrued = line.account_number.startsWith('17')
+    for (const part of ofEntry) {
+      const share = accrued ? (part.accrued_share ?? 0) : part.share
+      if (share === 0) continue
+      read.push({
+        account_number: part.target_account,
+        debit_amount: multiplyOre(Number(line.debit_amount) || 0, share),
+        credit_amount: multiplyOre(Number(line.credit_amount) || 0, share),
+      })
+    }
+  }
+  return read
+}
+
+/**
+ * The rutor ruta 49 nets (FK009): summaMoms = (10 + 11 + 12 + 30 + 31 + 32 +
+ * 60 + 61 + 62) - 48, as box and sign. rutorFromTotals spells the same sum
+ * out; a breakdown of ruta 49 by account (the vat_payable measure,
+ * lib/measures) reads it from here, and a test there pins the two together.
+ */
+export const RUTA_49_TERMS: ReadonlyArray<{ box: keyof VatDeclarationRutor; sign: 1 | -1 }> = [
+  { box: 'ruta10', sign: 1 },
+  { box: 'ruta11', sign: 1 },
+  { box: 'ruta12', sign: 1 },
+  { box: 'ruta30', sign: 1 },
+  { box: 'ruta31', sign: 1 },
+  { box: 'ruta32', sign: 1 },
+  { box: 'ruta60', sign: 1 },
+  { box: 'ruta61', sign: 1 },
+  { box: 'ruta62', sign: 1 },
+  { box: 'ruta48', sign: -1 },
+]
+
+/** One account's balance as it lands in one ruta, unrounded. */
+export interface VatRutaContribution {
+  account_number: string
+  box: keyof VatDeclarationRutor
+  side: 'credit' | 'debit'
+  /** The account's balance on its ruta's side: credit - debit for 'credit'. */
+  amount: number
+}
+
+type DynamicRutaAccounts = Pick<DynamicVatAccounts, 'mappingByAccount' | 'explicitAccounts'> | string[]
+
+/**
+ * What each account adds to its ruta, in the order rutorFromTotals adds it:
+ * the fixed BAS map (ACCOUNT_RUTA) first, minus the accounts the company
+ * classified itself, then the company's own classification. rutorFromTotals
+ * is a fold over this list, so a breakdown read from it cannot disagree with
+ * the filed rutor.
+ */
+export function vatRutaContributions(
+  totals: Map<string, { debit: number; credit: number }>,
+  dynamicVatAccounts?: DynamicRutaAccounts,
+): VatRutaContribution[] {
+  const dynamic = Array.isArray(dynamicVatAccounts)
+    ? {
+        mappingByAccount: new Map(dynamicVatAccounts.map((account) => [
+          account, { box: 'ruta05' as const, side: 'credit' as const },
+        ])),
+        explicitAccounts: new Set<string>(),
+      }
+    : dynamicVatAccounts
+  const contributions: VatRutaContribution[] = []
+
+  for (const [account, mapping] of Object.entries(ACCOUNT_RUTA)) {
+    if (dynamic?.explicitAccounts.has(account)) continue
+    const t = totals.get(account)
+    if (!t) continue
+    const balance = mapping.side === 'credit'
+      ? t.credit - t.debit
+      : t.debit - t.credit
+    contributions.push({ account_number: account, box: mapping.box, side: mapping.side, amount: balance })
+  }
+
+  for (const [account, mapping] of dynamic?.mappingByAccount ?? []) {
+    const t = totals.get(account)
+    if (!t) continue
+    const balance = mapping.side === 'credit' ? t.credit - t.debit : t.debit - t.credit
+    contributions.push({ account_number: account, box: mapping.box, side: mapping.side, amount: balance })
+  }
+
+  return contributions
+}
+
+/**
+ * Map aggregated per-account totals to the momsdeklaration boxes, including
+ * the recomputed ruta 49 net (FK009). Pure projection over ACCOUNT_RUTA plus
+ * the company's own ruta 05 accounts (fetchDynamicRuta05Accounts), folded
+ * over vatRutaContributions.
+ *
+ * `dynamicRuta05Accounts` is optional so callers that only need the 26xx boxes
+ * keep working untouched: ruta 05 is a beskattningsunderlag, not moms, so it
+ * never reaches ruta 49 and the settlement proposal nets the same either way.
+ */
+export function rutorFromTotals(
+  totals: Map<string, { debit: number; credit: number }>,
+  dynamicVatAccounts?: DynamicRutaAccounts,
+): VatDeclarationRutor {
+  const rutor: VatDeclarationRutor = {
+    ruta05: 0, ruta06: 0, ruta07: 0, ruta08: 0,
+    ruta10: 0, ruta11: 0, ruta12: 0,
+    ruta20: 0, ruta21: 0, ruta22: 0, ruta23: 0, ruta24: 0,
+    ruta30: 0, ruta31: 0, ruta32: 0,
+    ruta35: 0, ruta36: 0, ruta37: 0, ruta38: 0,
+    ruta39: 0, ruta40: 0, ruta41: 0, ruta42: 0,
+    ruta48: 0, ruta49: 0,
+    ruta50: 0, ruta60: 0, ruta61: 0, ruta62: 0,
+  }
+
+  for (const contribution of vatRutaContributions(totals, dynamicVatAccounts)) {
+    rutor[contribution.box] = roundOre(rutor[contribution.box] + contribution.amount)
+  }
+
+  // FK009: summaMoms = (10 + 11 + 12 + 30 + 31 + 32 + 60 + 61 + 62) - 48
+  rutor.ruta49 = roundOre(
+    rutor.ruta10 + rutor.ruta11 + rutor.ruta12 +
+    rutor.ruta30 + rutor.ruta31 + rutor.ruta32 +
+    rutor.ruta60 + rutor.ruta61 + rutor.ruta62 -
+    rutor.ruta48
+  )
+
+  return rutor
+}
+
+/** The momsdeklaration of a period as the ledger gives it, before any presentation. */
+export interface VatDeclarationLedger extends VatAccountTotals {
+  dynamicVatAccounts: DynamicVatAccounts
+  rutor: VatDeclarationRutor
+}
+
+/**
+ * The one definition of a period's rutor: the company's own account
+ * classification (momskod on class 3-6 accounts, momsruta on 26xx accounts),
+ * the ledger totals measured over those accounts and the fixed BAS map, and
+ * rutorFromTotals over both. The declaration and the settlement proposal both
+ * read it, so the net the settlement books is the net the declaration files.
+ * The settlement once called rutorFromTotals without the company's accounts:
+ * a 26xx account with its own momsruta then landed in its BAS ruta (or, for a
+ * number BAS does not know, in none), and the whole-krona net moved.
+ */
+export async function loadVatDeclarationLedger(
+  supabase: SupabaseClient,
+  companyId: string,
+  start: string,
+  end: string,
+): Promise<VatDeclarationLedger> {
+  // Which of the company's OWN class 3 accounts count as momspliktig
+  // försäljning. Resolved from their "Standard moms" rather than a fixed BAS
+  // list, because NoNox seeds no varugrupp accounts: every 3011/3013-style
+  // konto is user-added and would otherwise never be fetched at all (#1261).
+  const dynamicVatAccounts = await fetchDynamicVatAccounts(supabase, companyId)
+
+  // The unconfigured class 3 accounts and moms accounts ride along so the
+  // declaration can name the ones with a balance (revenueAccountsWithoutRuta,
+  // vatAccountsWithoutRuta). They join p_accounts only, which measures:
+  // rutorFromTotals never sums them, and the settlement shapes read only the
+  // ruta and net lists (a 26xx line is never an "other" line), so no filed
+  // figure moves.
+  const ledger = await fetchVatAccountTotals(
+    supabase, companyId, start, end,
+    [
+      ...dynamicVatAccounts.accounts,
+      ...dynamicVatAccounts.unconfiguredRevenueAccounts.keys(),
+      ...dynamicVatAccounts.unconfiguredVatAccounts.keys(),
+    ],
+  )
+
+  return { ...ledger, dynamicVatAccounts, rutor: rutorFromTotals(ledger.totals, dynamicVatAccounts) }
+}
+
+/**
+ * Every VAT account (26xx) a VAT ruta of this declaration reads: the fixed BAS
+ * output accounts (rutor 10-12, 30-32, 60-62) and input accounts (ruta 48),
+ * plus any 26xx account the company routed to a ruta itself (vat_box, e.g. a
+ * Fortnox chart's 2617). These are the accounts a momsredovisning clears.
+ */
+export function vatClearingAccounts(
+  dynamicVatAccounts: Pick<DynamicVatAccounts, 'mappingByAccount'>,
+): string[] {
+  const accounts = new Set([...VAT_OUTPUT_ACCOUNTS, ...VAT_INPUT_ACCOUNTS])
+  for (const account of dynamicVatAccounts.mappingByAccount.keys()) {
+    if (account.startsWith('26')) accounts.add(account)
+  }
+  return [...accounts].sort()
+}
+
+/**
+ * Project the reverse-charge input pair (2645/2647) out of a full totals map,
+ * for `VatDeclaration.rcInputAccountTotals`.
+ *
+ * Both keys are always present, zeros included, so the wire shape is stable and
+ * an absent field keeps meaning "this producer does not carry the pair" rather
+ * than "no reverse charge in the period".
+ */
+function rcInputTotals(
+  totals: Map<string, { debit: number; credit: number }>
+): Record<string, { debit: number; credit: number }> {
+  const pair: Record<string, { debit: number; credit: number }> = {}
+  for (const account of RC_INPUT_VAT_ACCOUNTS) {
+    const t = totals.get(account)
+    pair[account] = { debit: roundOre(t?.debit ?? 0), credit: roundOre(t?.credit ?? 0) }
+  }
+  return pair
+}
+
+/** BAS 2616/2626/2636, utgående moms VMB 25/12/6 %, and the rate key of the ruta each one files in. */
+const VMB_OUTPUT_VAT_RATE_BY_BOX: Readonly<Partial<Record<keyof VatDeclarationRutor, 'r25' | 'r12' | 'r6'>>> = {
+  ruta10: 'r25', ruta11: 'r12', ruta12: 'r6',
+}
+const VMB_OUTPUT_VAT_ACCOUNTS: ReadonlySet<string> = new Set(['2616', '2626', '2636'])
+
+/**
+ * The period's VMB output VAT per momssats, for `VatDeclaration.vmbOutputVatByRate`:
+ * what 2616/2626/2636 add to rutor 10-12, read through vatRutaContributions so
+ * an account the company routed to another ruta (a momsruta of its own) is not
+ * read as VMB moms.
+ */
+export function vmbOutputVatByRate(
+  totals: Map<string, { debit: number; credit: number }>,
+  dynamicVatAccounts?: DynamicRutaAccounts,
+): { r25: number; r12: number; r6: number } {
+  const byRate = { r25: 0, r12: 0, r6: 0 }
+  for (const contribution of vatRutaContributions(totals, dynamicVatAccounts)) {
+    if (!VMB_OUTPUT_VAT_ACCOUNTS.has(contribution.account_number)) continue
+    const rate = VMB_OUTPUT_VAT_RATE_BY_BOX[contribution.box]
+    if (rate) byRate[rate] = roundOre(byRate[rate] + contribution.amount)
+  }
+  return byRate
+}
+
+/**
+ * Rebuild the per-account totals map `runVatDeclarationChecks` takes as its
+ * optional second argument, from a declaration that may have arrived as JSON
+ * over HTTP.
+ *
+ * Returns undefined when the pair is absent, which makes the check fall back to
+ * its weaker ruta 48 comparison. That is deliberate: an empty map would read as
+ * "0 kr beräknad ingående moms" and turn a correct declaration into a warning.
+ */
+export function rcInputTotalsFromDeclaration(
+  declaration: Pick<VatDeclaration, 'rcInputAccountTotals'>
+): VatCheckAccountTotals | undefined {
+  const pair = declaration.rcInputAccountTotals
+  return pair ? new Map(Object.entries(pair)) : undefined
+}
+
+/**
+ * 3950 Återvunna, tidigare avskrivna kundfordringar. A recovery booked by
+ * lib/customer-loss reaches ruta 05 through the customer-loss rule below (its
+ * recorded base), so only that part of the account's balance is left out of
+ * the REVENUE_ACCOUNT_WITHOUT_RUTA warning; 3950 booked any other way (by
+ * hand, say) is warned about as before.
+ */
+const CUSTOMER_LOSS_RECOVERY_ACCOUNT = '3950'
+
+/**
+ * The kundförlust rule for rutorna 05 to 08 (build spec 4.2 G and H, ML 8 kap
+ * 16 § and 7 kap 43 §).
+ *
+ * A konstaterad kundförlust reduces the beskattningsunderlag as well as the
+ * output VAT, and a recovery reports both again. The voucher moves the VAT
+ * on 26xx (rutorna 10 to 12) but books the net on 6351 and 3950, which no
+ * class-3 sum sees. So the declaration reads the per-account bases the
+ * decision recorded (invoice_write_offs.vat_by_rate[].base, checked against
+ * the voucher by record_invoice_write_off), dated by the voucher: a
+ * konstaterad row lowers the base, a recovery raises it, and the annulment a
+ * storno leaves undoes either in the storno's period. Each base goes back to
+ * the ruta its sale was declared in, read off the output VAT account: hyra
+ * under frivillig skattskyldighet (2613/2623/2633) to ruta 08, vinstmarginal
+ * (2616/2626/2636) to ruta 07, uttag (2612/2622/2632) to ruta 06, every
+ * other sale to ruta 05. Rows without a VAT share (export, reverse charge,
+ * exempt, or a never-booked kontantmetod invoice) carry no base and move
+ * nothing.
+ */
+export interface CustomerLossVatAdjustment {
+  ruta05: number
+  ruta06: number
+  ruta07: number
+  ruta08: number
+  /** The ruta 05 part per rate (the declaration's base25/12/6 breakdown). */
+  base25: number
+  base12: number
+  base6: number
+  /**
+   * The net the recoveries put on 3950 in the period, less what the
+   * annulment of a recovery took back: the part of 3950 this rule declares.
+   */
+  recoveredNet: number
+}
+
+/** The ruta of the sale behind an output VAT account (ruta 05 unless listed). */
+const CUSTOMER_LOSS_BASE_RUTA: Readonly<Record<string, 'ruta06' | 'ruta07' | 'ruta08'>> = {
+  '2612': 'ruta06', '2622': 'ruta06', '2632': 'ruta06',
+  '2616': 'ruta07', '2626': 'ruta07', '2636': 'ruta07',
+  '2613': 'ruta08', '2623': 'ruta08', '2633': 'ruta08',
+}
+
+interface CustomerLossVatRow {
+  kind: string
+  vat_by_rate: Array<{ account?: string; rate: number; vat?: number; base: number }> | null
+  /** On 3950 for a recovery (and copied onto its annulment). */
+  net_amount?: number | string | null
+  /** For an annulment: the kind of the decision it annuls. */
+  reversed_kind?: string | null
+}
+
+export function customerLossVatAdjustment(rows: CustomerLossVatRow[]): CustomerLossVatAdjustment {
+  const out: CustomerLossVatAdjustment = { ruta05: 0, ruta06: 0, ruta07: 0, ruta08: 0, base25: 0, base12: 0, base6: 0, recoveredNet: 0 }
+  for (const row of rows) {
+    const effective = row.kind === 'annulled' ? row.reversed_kind : row.kind
+    const sign =
+      effective === 'confirmed' ? -1 : effective === 'recovered' ? 1 : 0
+    if (sign === 0) continue
+    const direction = row.kind === 'annulled' ? -sign : sign
+    if (effective === 'recovered') out.recoveredNet = roundOre(out.recoveredNet + direction * (Number(row.net_amount) || 0))
+    for (const share of row.vat_by_rate ?? []) {
+      const base = Number(share.base) || 0
+      if (base === 0) continue
+      const ruta = (share.account && CUSTOMER_LOSS_BASE_RUTA[share.account]) || 'ruta05'
+      out[ruta] = roundOre(out[ruta] + direction * base)
+      if (ruta !== 'ruta05') continue
+      const bucket = share.rate === 25 ? 'base25' : share.rate === 12 ? 'base12' : share.rate === 6 ? 'base6' : null
+      if (bucket) out[bucket] = roundOre(out[bucket] + direction * base)
+    }
+  }
+  return out
+}
+
+/** Adds a kundförlust adjustment to rutor projected from the ledger (05 to 08; 10 to 12 already moved with 26xx). */
+export function applyCustomerLossVatAdjustment<T extends { ruta05: number; ruta06: number; ruta07: number; ruta08: number }>(
+  rutor: T,
+  adjustment: CustomerLossVatAdjustment,
+): T {
+  rutor.ruta05 = roundOre(rutor.ruta05 + adjustment.ruta05)
+  rutor.ruta06 = roundOre(rutor.ruta06 + adjustment.ruta06)
+  rutor.ruta07 = roundOre(rutor.ruta07 + adjustment.ruta07)
+  rutor.ruta08 = roundOre(rutor.ruta08 + adjustment.ruta08)
+  return rutor
+}
+
+/**
+ * PostgREST's "table not in the schema cache" and Postgres' undefined_table:
+ * a deployment that serves before the invoice_write_offs migration applied.
+ */
+function isMissingTable(error: { code?: string } | null | undefined): boolean {
+  return error?.code === 'PGRST205' || error?.code === '42P01'
+}
+
+/**
+ * The kundförlust decisions dated in the period, with what each annulment
+ * annuls. Read on every declaration whatever CUSTOMER_LOSS_ENABLED says: a
+ * filed figure includes every decision that exists. A database without the
+ * table yet (the deployment ran ahead of its migration) holds no decisions:
+ * no rows, with a warning; any other failure throws.
+ */
+/**
+ * Whether a reverse-charge supplier invoice of the period (dated in it, or
+ * paid in it under kontantmetoden) has a row that deducts only part of its
+ * self-assessed moms (reverse_charge_deduction_share, ML 2023:200 13 kap.
+ * 29 §). Then the output moms in rutor 30-32 is above the input moms on
+ * 2645/2647 by design, and the checks do not read that as moms forgotten
+ * (VatDeclaration.rcDeductionShareStated). Read only when rutor 30-32 exceed
+ * that input, over the period's reverse-charge invoices alone. A failed read
+ * answers false: the checks then judge the period as they did before shares
+ * existed.
+ */
+export async function fetchRcDeductionShareStated(
+  supabase: SupabaseClient,
+  companyId: string,
+  start: string,
+  end: string,
+): Promise<boolean> {
+  type Row = { id: string; supplier_invoice_items: Array<{ reverse_charge_deduction_share: number | string | null }> | null }
+  const states = (rows: Row[]) => rows.some((row) => (row.supplier_invoice_items ?? []).some((item) => item.reverse_charge_deduction_share != null))
+  try {
+    // Dated in the period (the registration), or paid in it (kontantmetoden).
+    const dated = await fetchAllRows<Row>(({ from, to }) =>
+      supabase
+        .from('supplier_invoices')
+        .select('id, supplier_invoice_items(reverse_charge_deduction_share)')
+        .eq('company_id', companyId)
+        .eq('reverse_charge', true)
+        .gte('invoice_date', start)
+        .lte('invoice_date', end)
+        .order('id', { ascending: true })
+        .range(from, to),
+    )
+    if (states(dated)) return true
+    const paid = await fetchAllRows<Row>(({ from, to }) =>
+      supabase
+        .from('supplier_invoices')
+        .select('id, supplier_invoice_items(reverse_charge_deduction_share)')
+        .eq('company_id', companyId)
+        .eq('reverse_charge', true)
+        .gte('paid_at', start)
+        .lte('paid_at', `${end}T23:59:59.999Z`)
+        .order('id', { ascending: true })
+        .range(from, to),
+    )
+    return states(paid)
+  } catch (err) {
+    log.warn('reverse-charge deduction share read failed; the checks judge the period without it', {
+      companyId,
+      error: err instanceof Error ? err.message : String(err),
+    })
+    return false
+  }
+}
+
+export async function fetchCustomerLossVatAdjustment(
+  supabase: SupabaseClient,
+  companyId: string,
+  start: string,
+  end: string,
+): Promise<CustomerLossVatAdjustment> {
+  let tableMissing = false
+  // Paged: a filed figure must never rest on PostgREST's silent row cap.
+  const rows = await fetchAllRows<CustomerLossVatRow & { id: string; reverses_id: string | null }>(async ({ from, to }) => {
+    const page = await supabase
+      .from('invoice_write_offs')
+      .select('id, kind, vat_by_rate, net_amount, reverses_id')
+      .eq('company_id', companyId)
+      .in('kind', ['confirmed', 'recovered', 'annulled'])
+      .gte('entry_date', start)
+      .lte('entry_date', end)
+      .order('id', { ascending: true })
+      .range(from, to)
+    if (isMissingTable(page.error)) {
+      tableMissing = true
+      return { data: [], error: null }
+    }
+    return page
+  })
+  if (tableMissing) {
+    log.warn('invoice_write_offs is missing: the momsdeklaration counts no kundförlust decisions until its migration is applied', { companyId })
+  }
+  const reversedIds = [...new Set(rows.filter((r) => r.kind === 'annulled' && r.reverses_id).map((r) => r.reverses_id as string))]
+  const reversedKind = new Map<string, string>()
+  for (let i = 0; i < reversedIds.length; i += 200) {
+    const { data: reversed, error: reversedError } = await supabase
+      .from('invoice_write_offs')
+      .select('id, kind')
+      .eq('company_id', companyId)
+      .in('id', reversedIds.slice(i, i + 200))
+    if (reversedError) throw new Error(`invoice_write_offs lookup failed: ${reversedError.message}`)
+    for (const r of (reversed ?? []) as Array<{ id: string; kind: string }>) reversedKind.set(r.id, r.kind)
+  }
+  return customerLossVatAdjustment(
+    rows.map((r) => ({ ...r, reversed_kind: r.reverses_id ? reversedKind.get(r.reverses_id) ?? null : null })),
+  )
+}
+
+/**
+ * The class 3 accounts with a balance in the period that this declaration puts
+ * in no ruta (#3387): no momskod, no momssats (configured or inferred) and not
+ * in ACCOUNT_RUTA. Feeds the REVENUE_ACCOUNT_WITHOUT_RUTA warning.
+ *
+ * Derived from the SAME resolution the figures use, so the warning and the
+ * declaration cannot disagree: `unconfiguredRevenueAccounts` is what
+ * fetchDynamicVatAccounts left out of `mappingByAccount` for want of any
+ * classification, and ACCOUNT_RUTA is exactly what rutorFromTotals sums by
+ * number. An account in ACCOUNT_TO_BOX (lib/vat/moms-box-mapping.ts) but not
+ * in ACCOUNT_RUTA is listed on purpose: the declaration does not sum it.
+ *
+ * Read-only: nothing here changes a filed figure. Whether such an account
+ * should be inferred into ruta 05 is an open decision; until then the user is
+ * told and sets the momskod.
+ *
+ * `amount` is the net credit balance rounded to öre; zero balances (activity
+ * that nets out) are dropped because they understate nothing. Sorted by
+ * account number so the message is stable.
+ */
+export function revenueAccountsWithoutRuta(
+  totals: VatCheckAccountTotals,
+  dynamicVatAccounts: Partial<Pick<DynamicVatAccounts, 'unconfiguredRevenueAccounts'>>,
+  /** The period's kundförlust adjustment: its recoveries on 3950 are declared through ruta 05 already. */
+  customerLoss?: Pick<CustomerLossVatAdjustment, 'recoveredNet'> | null,
+): VatRevenueAccountWithoutRuta[] {
+  const result: VatRevenueAccountWithoutRuta[] = []
+  for (const [account, name] of dynamicVatAccounts.unconfiguredRevenueAccounts ?? []) {
+    if (isRevenueAccountReadByNumber(account)) continue
+    const t = totals.get(account)
+    if (!t) continue
+    const declaredElsewhere = account === CUSTOMER_LOSS_RECOVERY_ACCOUNT ? (customerLoss?.recoveredNet ?? 0) : 0
+    const amount = roundOre(t.credit - t.debit - declaredElsewhere)
+    if (amount === 0) continue
+    result.push({ account_number: account, account_name: name, amount })
+  }
+  return result.sort((a, b) => a.account_number.localeCompare(b.account_number))
+}
+
+/**
+ * The moms accounts (BAS 2610-2649) with a balance in the period that this
+ * declaration puts in no ruta: not in ACCOUNT_RUTA and without a momsruta of
+ * the company's own (DynamicVatAccounts.unconfiguredVatAccounts). Feeds the
+ * VAT_ACCOUNT_WITHOUT_RUTA warning. Typically a chart that predates BAS 2026
+ * (2617/2627/2637 utgående moms omvänd skattskyldighet, 2643/2644 ingående
+ * moms) brought in by an import, which never sets a momsruta.
+ *
+ * Read-only: no filed figure moves. Which ruta the account belongs in is the
+ * user's to say (the account name varies between charts), so the declaration
+ * names it and the user sets the momsruta on the account.
+ *
+ * `amount` is the balance on the account's own side, rounded to öre: credit
+ * for utgående moms (2610-2639), debit for ingående moms (2640-2649). Zero
+ * balances are dropped. Sorted by account number so the message is stable.
+ */
+export function vatAccountsWithoutRuta(
+  totals: VatCheckAccountTotals,
+  dynamicVatAccounts: Partial<Pick<DynamicVatAccounts, 'unconfiguredVatAccounts'>>,
+): VatAccountWithoutRuta[] {
+  const result: VatAccountWithoutRuta[] = []
+  for (const [account, name] of dynamicVatAccounts.unconfiguredVatAccounts ?? []) {
+    if (ACCOUNT_RUTA[account]) continue
+    const t = totals.get(account)
+    if (!t) continue
+    const amount = roundOre(account < '2640' ? t.credit - t.debit : t.debit - t.credit)
+    if (amount === 0) continue
+    result.push({ account_number: account, account_name: name, amount })
+  }
+  return result.sort((a, b) => a.account_number.localeCompare(b.account_number))
+}
+
+/**
+ * The declaration plus what a reader of it needs and the declaration itself
+ * does not carry: which branch of resolvePeriodDates produced the range, and
+ * the untagged verifikat the totals left out as momsredovisning. The agent VAT
+ * report and close check (./vat-close-check.ts) read these, so they show the
+ * filed rutor instead of projecting the aggregate a second time.
+ */
+export interface ComputedVatDeclaration {
+  declaration: VatDeclaration
+  periodSource: VatPeriodSource
+  settlementShapedEntries: VatSettlementShapedEntry[]
+}
+
+/**
+ * Calculate VAT declaration from the general ledger.
+ *
+ * Sums posted journal entry lines on the BAS accounts in ACCOUNT_RUTA per the
+ * SKV 4700 form mapping. Pure ledger projection: no supplier classification
+ * or other side-channel signals.
+ *
+ *   - ruta 49 = (10 + 11 + 12 + 30 + 31 + 32 + 60 + 61 + 62) - 48
+ *
+ * INVARIANT: the company's accounting method (faktureringsmetoden vs
+ * kontantmetoden) needs no parameter here and must not become one. The method
+ * is already baked into journal entry TIMING: kontantmetod companies post
+ * VAT-bearing entries at payment date, faktureringsmetod companies at invoice
+ * date, so summing posted lines per period is correct for both. A method
+ * parameter existed until 2026-07-23 and was silently ignored; it was removed
+ * so no future code path can branch on a value that callers hard-code.
+ */
+export async function computeVatDeclaration(
+  supabase: SupabaseClient,
+  companyId: string,
+  periodType: VatPeriodType,
+  year: number,
+  period: number,
+  options: { fiscalPeriodId?: string } = {}
+): Promise<ComputedVatDeclaration> {
+  // For yearly VAT this resolves to the räkenskapsår bounds (when a fiscal
+  // period is supplied), not the calendar year, or to its months after the
+  // periods Skatteverket decided on their own: see resolvePeriodDates.
+  const { start, end, source: periodSource, helarsmomsDecisions } = await resolvePeriodDates(
+    supabase, companyId, periodType, year, period, options.fiscalPeriodId
+  )
+
+  // The rutor, the per-account totals behind them and the per-source_type
+  // entry counts for the metadata, from the one definition the settlement
+  // proposal reads too (loadVatDeclarationLedger).
+  const { totals, sourceTypeCounts, settlementShapedEntries, dynamicVatAccounts, rutor } =
+    await loadVatDeclarationLedger(supabase, companyId, start, end)
+
+  // Kundförlust: rutorna 05 to 08 follow the output VAT a write-off or a
+  // recovery moved (see customerLossVatAdjustment).
+  const customerLoss = await fetchCustomerLossVatAdjustment(supabase, companyId, start, end)
+  // Whether a reverse-charge purchase of the period states a deduction
+  // share: read only when the output moms in rutor 30-32 is above the input
+  // moms on 2645/2647, the one case it can explain.
+  const rcInputBalance = Object.values(rcInputTotals(totals)).reduce((sum, t) => sum + t.debit - t.credit, 0)
+  const rcDeductionShareStated = rutor.ruta30 + rutor.ruta31 + rutor.ruta32 > rcInputBalance + 0.5
+    ? await fetchRcDeductionShareStated(supabase, companyId, start, end)
+    : false
+  applyCustomerLossVatAdjustment(rutor, customerLoss)
+
+  // Compute per-rate base amounts from individual revenue accounts. The
+  // company's own accounts carry their rate on the konto itself, so they land
+  // in the same three buckets: without that, a 3013 company would show a
+  // ruta 05 base that none of base25/12/6 accounts for.
+  //
+  // These three are REPORTING metadata (breakdown.invoices), not check inputs:
+  // vat-declaration-checks.ts derives its expected base from the output-VAT
+  // rutor (ruta10/0.25 + ruta11/0.12 + ruta12/0.06) and never reads base25/12/6.
+  // So an incomplete split understates nothing that gets filed; it only makes
+  // the breakdown fail to add up to ruta 05.
+  const revenueByRate = {
+    base25: 0,  // 3001
+    base12: 0,  // 3002
+    base6: 0,   // 3003
+  }
+  const RATE_BUCKET = { 0.25: 'base25', 0.12: 'base12', 0.06: 'base6' } as const
+  for (const [account, rate] of [['3001', 'base25'], ['3002', 'base12'], ['3003', 'base6']] as const) {
+    if (dynamicVatAccounts.explicitAccounts.has(account)) continue
+    const t = totals.get(account)
+    if (t) revenueByRate[rate] = roundOre(t.credit - t.debit)
+  }
+  for (const [account, rate] of dynamicVatAccounts.rateByAccount) {
+    const t = totals.get(account)
+    if (!t) continue
+    const bucket = RATE_BUCKET[rate as keyof typeof RATE_BUCKET]
+    if (!bucket) continue
+    revenueByRate[bucket] = roundOre(revenueByRate[bucket] + (t.credit - t.debit))
+  }
+  revenueByRate.base25 = roundOre(revenueByRate.base25 + customerLoss.base25)
+  revenueByRate.base12 = roundOre(revenueByRate.base12 + customerLoss.base12)
+  revenueByRate.base6 = roundOre(revenueByRate.base6 + customerLoss.base6)
+  // Accounts the static map ALREADY sums into ruta 05 (3000, the 30xx
+  // gruppkonto) but whose rate only exists as the konto's "Standard moms".
+  // Rate-only on purpose: their balance is in ruta 05 either way, so adding
+  // them to dynamicRuta05.accounts would double the filed figure.
+  for (const [account, rate] of dynamicVatAccounts.staticRateByAccount) {
+    const t = totals.get(account)
+    if (!t) continue
+    const bucket = RATE_BUCKET[rate as keyof typeof RATE_BUCKET]
+    if (!bucket) continue
+    revenueByRate[bucket] = roundOre(revenueByRate[bucket] + (t.credit - t.debit))
+  }
+
+  // Entry counts by source type for metadata: aggregated by the RPC in the
+  // same round trip as the totals (SQL GROUP BY, so a busy VAT period can
+  // never truncate the counts).
+  const invoiceSources = new Set([
+    'invoice_created', 'invoice_paid', 'invoice_cash_payment', 'credit_note',
+  ])
+  let invoiceCount = 0
+  let transactionCount = 0
+  for (const [sourceType, n] of Object.entries(sourceTypeCounts)) {
+    if (invoiceSources.has(sourceType)) invoiceCount += n
+    else if (sourceType === 'bank_transaction') transactionCount += n
+  }
+
+  const declaration: VatDeclaration = {
+    period: { type: periodType, year, period, start, end },
+    rutor,
+    // The 2645/2647 pair travels with the declaration so an HTTP caller can run
+    // the sharp RC_INPUT_VAT_MISMATCH comparison instead of the ruta 48
+    // fallback: see VatDeclaration.rcInputAccountTotals.
+    rcInputAccountTotals: rcInputTotals(totals),
+    // A stated limited deduction on a reverse-charge purchase of the period:
+    // see VatDeclaration.rcDeductionShareStated.
+    ...(rcDeductionShareStated ? { rcDeductionShareStated: true } : {}),
+    // Per-momssats RC basis balances (44xx/45xx), the downgrade evidence for
+    // the per-voucher gap tiering: see VatDeclaration.rcBasisByRate.
+    rcBasisByRate: rcBasisTotalsByRate(totals, dynamicVatAccounts),
+    // The VMB moms on 2616/2626/2636, for VMB_BASE_VAT_MISMATCH: see
+    // VatDeclaration.vmbOutputVatByRate.
+    vmbOutputVatByRate: vmbOutputVatByRate(totals, dynamicVatAccounts),
+    // Class 3 balances that reach no ruta, for REVENUE_ACCOUNT_WITHOUT_RUTA:
+    // see VatDeclaration.revenueAccountsWithoutRuta.
+    revenueAccountsWithoutRuta: revenueAccountsWithoutRuta(totals, dynamicVatAccounts, customerLoss),
+    // Moms accounts whose balance reaches no ruta, for VAT_ACCOUNT_WITHOUT_RUTA:
+    // see VatDeclaration.vatAccountsWithoutRuta.
+    vatAccountsWithoutRuta: vatAccountsWithoutRuta(totals, dynamicVatAccounts),
+    // Where Skatteverket's decisions placed a helårsmoms period, and why: see
+    // VatDeclaration.helarsmomsDecisions.
+    ...(helarsmomsDecisions ? { helarsmomsDecisions } : {}),
+    invoiceCount,
+    transactionCount,
+    breakdown: {
+      invoices: {
+        ruta05: rutor.ruta05,
+        ruta06: rutor.ruta06,
+        ruta07: rutor.ruta07,
+        ruta10: rutor.ruta10,
+        ruta11: rutor.ruta11,
+        ruta12: rutor.ruta12,
+        ruta39: rutor.ruta39,
+        ruta40: rutor.ruta40,
+        base25: revenueByRate.base25,
+        base12: revenueByRate.base12,
+        base6: revenueByRate.base6,
+      },
+      transactions: { ruta48: rutor.ruta48 },
+      receipts: { ruta48: 0 },
+      reverseCharge: {
+        ruta20: rutor.ruta20,
+        ruta21: rutor.ruta21,
+        ruta22: rutor.ruta22,
+        ruta23: rutor.ruta23,
+        ruta24: rutor.ruta24,
+        ruta30: rutor.ruta30,
+        ruta31: rutor.ruta31,
+        ruta32: rutor.ruta32,
+      },
+    },
+  }
+  return { declaration, periodSource, settlementShapedEntries }
+}
+
+/**
+ * The momsdeklaration as filed (computeVatDeclaration's declaration), for callers
+ * that only need the declaration itself.
+ */
+export async function calculateVatDeclaration(
+  supabase: SupabaseClient,
+  companyId: string,
+  periodType: VatPeriodType,
+  year: number,
+  period: number,
+  options: { fiscalPeriodId?: string } = {}
+): Promise<VatDeclaration> {
+  return (await computeVatDeclaration(supabase, companyId, periodType, year, period, options)).declaration
+}
+
+/**
+ * Format period label for display
+ */
+export function formatPeriodLabel(
+  periodType: VatPeriodType,
+  year: number,
+  period: number
+): string {
+  switch (periodType) {
+    case 'monthly':
+      const monthNames = [
+        'Januari', 'Februari', 'Mars', 'April', 'Maj', 'Juni',
+        'Juli', 'Augusti', 'September', 'Oktober', 'November', 'December'
+      ]
+      return `${monthNames[period - 1]} ${year}`
+    case 'quarterly':
+      return `Kvartal ${period} ${year}`
+    case 'yearly':
+      return `Helår ${year}`
+    default:
+      return `${year}`
+  }
+}

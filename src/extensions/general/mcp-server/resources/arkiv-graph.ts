@@ -1,0 +1,31 @@
+import type { McpResource } from './types'
+import { isArkivBrainEnabled } from '@/lib/arkiv/flag'
+import { getCompanyGraph } from '@/lib/arkiv/graph/snapshot'
+
+/**
+ * Arkiv phase 9b. The company graph, aggregated: clusters with counts, every
+ * node with its record reference, every link with the evidence behind it.
+ * Orient here, then pull one thing's neighbourhood with
+ * nonox_get_neighbourhood, and read a record with nonox_get_record.
+ */
+export const arkivGraphResource: McpResource = {
+  uri: 'NoNox://arkiv/graph',
+  name: 'Arkiv Company Graph',
+  description:
+    'The whole company as one graph: accounts with movement, counterparties, agreements, documents, registered facts, people, authorities and what is coming, as nodes with record references and links with evidence (a foreign key, a matched payment, or an aggregate). Aggregated so it stays small; nonox_get_neighbourhood expands one node.',
+  mimeType: 'application/json',
+  tools: ['nonox_get_neighbourhood'],
+  read: async ({ supabase, companyId }) => {
+    if (!isArkivBrainEnabled(companyId)) return { enabled: false, reason: 'Arkiv is not switched on for this company.' }
+    const graph = await getCompanyGraph(supabase, companyId)
+    return {
+      ...graph,
+      how_to: [
+        'Every node ref is a record reference: nonox_get_record reads it, nonox_get_source opens a document page, nonox_ask_document asks the text.',
+        'nonox_get_neighbourhood with a ref and a depth returns the subgraph around one thing, as JSON and as a plain adjacency list.',
+        'A node with meta.missing is something the books expect but the archive lacks; NoNox://arkiv/missing says how to resolve it.',
+        'series holds twelve months of movement per account, so "this month" and "the year so far" are the same snapshot.',
+      ],
+    }
+  },
+}

@@ -1,0 +1,20 @@
+{
+  "name": "nonox",
+  "interface": {
+    "displayName": "NoNox"
+  },
+  "plugins": [
+    {
+      "name": "nonox",
+      "source": {
+        "source": "local",
+        "path": "./packages/claude-plugin"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

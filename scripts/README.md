@@ -1,0 +1,34 @@
+# Repository scripts
+
+Run scripts from the repository root. Prefer the named commands in [package.json](../package.json) for routine development; these are also the entry points used by CI.
+
+| Purpose | Entry points |
+| --- | --- |
+| Extension registry | `npm run setup:extensions` |
+| Product skill bodies | `npm run skills:generate`, `npm run skills:check` |
+| Installable API skill | `npm run apiskill:generate`, `npm run apiskill:check` |
+| Taxonomy registry | `npm run taxonomy:generate`, `npm run taxonomy:check` |
+| Third-party list in NOTICE | `npm run notice:generate`, `npm run notice:check` |
+| Cron schedule (`cloudflare/crontab` from `cron.json`) | `npm run crontabs:generate`, then `node cloudflare/scripts/gen-jobs.mjs` |
+| Bookkeeping packs and community registry | `npm run validate:packs`, `npm run validate:registry` |
+| Existing lint, type, and code guards | `npm run check:lint`, `npm run check:types`, `npm run check:guards` |
+| Simulated company and its report checks (`sim/`) | `npm run sim:build`, `npm run test:sim` |
+
+## Operational tools
+
+| Directory | Purpose |
+| --- | --- |
+| `smoke-boot.sh` | Boots a built app image and checks it answers (run by `docker-publish.yml` before `latest` moves) |
+| `tool-pg/` | The Postgres and PostgREST stack the tool and sim tests run against (`npm run tools:pg:reset`, `npm run test:tools`) |
+| `nonox/` | Release tooling for the two repositories |
+| `ci/` | Helpers the CI workflows run; `replay-migrations.sh` applies migration files over one database connection, the session reset (`DISCARD ALL`) between files |
+| `ops/` | Read-only database snapshots; `background-freshness.sql` shows when each background path last did real work per company |
+| `perf/` | Performance analysis; [usage](perf/README.md) |
+| `peppol/`, `scb/` | Integration probes and discovery |
+| `data/` | Versioned input files for import tools, including tax tables |
+
+Standalone `backfill-*`, `repair-*`, `heal-*` and parity scripts are manual operator tools, not application startup steps: each is the companion of a shipped migration or module, for an install that holds older data. A lack of imports does not mean a manual tool is retired.
+
+Read a script's header before running it, and check which database your environment file points at first. Generated reports and customer data belong outside version control.
+
+Installing NoNox is covered by [cloudflare/README.md](../cloudflare/README.md); the scripts it runs live in `cloudflare/scripts/`.

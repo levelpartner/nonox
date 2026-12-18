@@ -1,0 +1,1530 @@
+/**
+ * The dividend register: a vinstutdelning from the stämma's decision to the
+ * payout, split per holder from the aktiebok and booked through the engine.
+ *
+ *   createDividend   records the decision (ABL 18 kap.) and splits it over
+ *                    the holders on the decisive day; checks it against
+ *                    fritt eget kapital (17:3) and warns; refuses an
+ *                    årsstämma dividend above the board's proposal (18:1).
+ *   bookDividend     books the decision (D 2098 or 2091 / K 2898) on the
+ *                    decision day and freezes the split; refuses a dividend
+ *                    above the fritt eget kapital, or with no balance sheet
+ *                    before the decision to check it against, or one that
+ *                    reaches a holder resident abroad (kupongskatt is not
+ *                    handled, foreign-holders.ts).
+ *   payDividend      links the payout verifikat already booked from the
+ *                    bank, or books the payout (D 2898 / K bank); refuses to
+ *                    book one while an unlinked verifikat already pays the
+ *                    dividend's amount out of 2898, unless asked to.
+ *   cancelDividend   withdraws a decided dividend; a booked or paid one is
+ *                    undone by storno of its decision and payout verifikat.
+ *   recordLedgerDividend
+ *                    the one-time "who received" step for a dividend booked
+ *                    before the aktiebok existed: recipients and amounts
+ *                    against the 2898 payout already in the ledger, so KU31
+ *                    can be filed for it. listPayoutsAwaitingRecipients
+ *                    lists those payouts with the aktiebok's split as the
+ *                    start; the person confirms or changes it.
+ *                    recordLedgerPayout takes one such payout by its
+ *                    verifikat and starts where the step starts (the
+ *                    machine door).
+ *
+ * The functions take plain inputs, so a stämma decision (W2) or an owner
+ * tax view (W4) can call them. Every write is dry-runnable; the dry run
+ * answers what the approver sees.
+ */
+import type { SupabaseClient } from '@supabase/supabase-js'
+import { todayIsoStockholm } from '@/lib/dates/iso'
+import { resolvePrimaryBankAccount } from '@/lib/bookkeeping/settlement-account'
+import { findFiscalPeriod } from '@/lib/bookkeeping/engine'
+import { generateTrialBalance } from '@/lib/reports/trial-balance'
+import { fetchEntryLines } from '@/lib/bookkeeping/entry-lines'
+import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
+import { roundOre, sumOre } from '@/lib/money'
+import { normalizeOrgNumber } from '@/lib/invariants/org-number'
+import type { OperationContext, OperationOutcome, OperationWarning } from '@/lib/operations/types'
+import { checkPartyRef, ensureRegisterParty, loadRegisterParties, loadRegisterPeople, matchRegisterPerson, PartyRefError, type PartyRef } from '../people'
+import { loadShareRegisterData } from '../share-register'
+import { HOLDING_KINDS, type RegisterParty } from '../types'
+import { splitDividend, type DistributionRow } from './dividend-math'
+import { checkFreeEquity, type FreeEquityCheck } from './free-equity'
+import { isForeignHolder, kupongskattMessageSv } from './foreign-holders'
+import { dividendDecisionLines, dividendPayoutLines, isAlreadyReversed, postCapitalEntry, reverseCapitalEntry } from './postings'
+import { syncKu31Deadline, upsertCapitalDeadline } from './deadlines'
+import {
+  DIVIDEND_LIABILITY_ACCOUNT,
+  type DividendDecidedBy,
+  type DividendSourceAccount,
+  type DividendStatus,
+  type RecordDateBasis,
+} from './types'
+
+export interface DividendRow {
+  id: string
+  company_id: string
+  decided_on: string
+  decided_by: DividendDecidedBy
+  decision_id: string | null
+  document_id: string | null
+  origin: 'register' | 'ledger'
+  share_class_ids: string[] | null
+  amount_per_share: number | null
+  total_amount: number
+  record_date: string
+  record_date_basis: RecordDateBasis
+  payment_date: string
+  source_account: DividendSourceAccount | null
+  prudence_confirmed: boolean
+  equity_check: Record<string, unknown>
+  status: DividendStatus
+  decision_entry_id: string | null
+  payout_entry_id: string | null
+  paid_on: string | null
+  note: string | null
+  created_at: string
+}
+
+export interface DistributionRecord {
+  party_id: string
+  share_count: number
+  amount: number
+  by_class: Array<{ share_class_id: string; code: string; shares: number }>
+}
+
+
+function normaliseDividend(row: Record<string, unknown>): DividendRow {
+  return {
+    ...(row as unknown as DividendRow),
+    total_amount: Number(row.total_amount),
+    amount_per_share: row.amount_per_share === null || row.amount_per_share === undefined ? null : Number(row.amount_per_share),
+  }
+}
+
+function warning(code: string, sv: string, en: string): OperationWarning {
+  return { code, message_sv: sv, message_en: en }
+}
+
+export async function loadDividends(supabase: SupabaseClient, companyId: string): Promise<DividendRow[]> {
+  const { data, error } = await supabase
+    .from('dividends')
+    .select('id, company_id, decided_on, decided_by, decision_id, document_id, origin, share_class_ids, amount_per_share, total_amount, record_date, record_date_basis, payment_date, source_account, prudence_confirmed, equity_check, status, decision_entry_id, payout_entry_id, paid_on, note, created_at')
+    .eq('company_id', companyId)
+    .order('decided_on', { ascending: false })
+  if (error) throw new Error(`dividends read failed: ${error.message}`)
+  return ((data ?? []) as Record<string, unknown>[]).map(normaliseDividend)
+}
+
+export async function loadDividend(supabase: SupabaseClient, companyId: string, id: string): Promise<DividendRow | null> {
+  const { data, error } = await supabase.from('dividends').select('id, company_id, decided_on, decided_by, decision_id, document_id, origin, share_class_ids, amount_per_share, total_amount, record_date, record_date_basis, payment_date, source_account, prudence_confirmed, equity_check, status, decision_entry_id, payout_entry_id, paid_on, note, created_at').eq('company_id', companyId).eq('id', id).maybeSingle()
+  if (error) throw new Error(`dividends read failed: ${error.message}`)
+  return data ? normaliseDividend(data as Record<string, unknown>) : null
+}
+
+export async function loadDistributions(supabase: SupabaseClient, companyId: string, dividendIds: string[]): Promise<Map<string, DistributionRecord[]>> {
+  const out = new Map<string, DistributionRecord[]>()
+  if (dividendIds.length === 0) return out
+  const { data, error } = await supabase
+    .from('dividend_distributions')
+    .select('dividend_id, party_id, share_count, amount, by_class')
+    .eq('company_id', companyId)
+    .in('dividend_id', dividendIds)
+  if (error) throw new Error(`dividend_distributions read failed: ${error.message}`)
+  for (const row of (data ?? []) as Array<{ dividend_id: string; party_id: string; share_count: number | string; amount: number | string; by_class: DistributionRecord['by_class'] }>) {
+    const list = out.get(row.dividend_id) ?? []
+    list.push({ party_id: row.party_id, share_count: Number(row.share_count), amount: Number(row.amount), by_class: row.by_class ?? [] })
+    out.set(row.dividend_id, list)
+  }
+  for (const list of out.values()) list.sort((a, b) => b.amount - a.amount || a.party_id.localeCompare(b.party_id))
+  return out
+}
+
+// ── The split ────────────────────────────────────────────────────────
+
+interface SplitResult {
+  rows: DistributionRow[]
+  total: number
+  totalShares: number
+  amountPerShare: number | null
+  parties: Map<string, RegisterParty>
+  asOf: string
+  warnings: OperationWarning[]
+  isAvstamningsbolag: boolean
+}
+
+async function splitFromRegister(
+  ctx: OperationContext,
+  args: { recordDate: string; decidedOn: string; paymentDate: string; shareClassIds: string[] | null; amountPerShare: number | null; total: number | null },
+): Promise<SplitResult> {
+  const today = todayIsoStockholm()
+  const asOf = args.recordDate > today ? today : args.recordDate
+  const data = await loadShareRegisterData(ctx, asOf)
+  const warnings: OperationWarning[] = []
+  if (args.recordDate > today) {
+    warnings.push(warning(
+      'DIVIDEND_RECORD_DATE_AHEAD',
+      `Avstämningen sker ${args.recordDate}; fördelningen bygger på aktieboken i dag. Byter aktier ägare före dess, kontrollera fördelningen innan utdelningen bokförs.`,
+      `The decisive day is ${args.recordDate}; the split uses today's register. If shares change hands before then, check the split before booking.`,
+    ))
+  }
+  const changed = data.events.some(
+    (e) => HOLDING_KINDS.includes(e.kind) && e.event_date > args.decidedOn && e.event_date <= args.paymentDate && args.paymentDate !== args.decidedOn,
+  )
+  if (changed) {
+    warnings.push(warning(
+      'DIVIDEND_OWNERSHIP_CHANGED',
+      'Aktier har bytt ägare mellan beslutsdagen och betalningsdagen. Kontrollera vilken dag som avgör vem som får utdelningen.',
+      'Shares changed hands between the decision and the payment day. Check which day decides who receives the dividend.',
+    ))
+  }
+  const split = splitDividend(
+    data.summary.holders.map((h) => ({ party_id: h.party_id, by_class: h.by_class })),
+    args.amountPerShare !== null ? { kind: 'per_share', amount_per_share: args.amountPerShare } : { kind: 'total', total: args.total ?? 0 },
+    args.shareClassIds,
+  )
+  return {
+    rows: split.rows,
+    total: split.total,
+    totalShares: split.total_shares,
+    amountPerShare: split.amount_per_share,
+    parties: data.parties,
+    asOf,
+    warnings,
+    isAvstamningsbolag: data.is_avstamningsbolag,
+  }
+}
+
+function equityWarnings(check: FreeEquityCheck, prudenceConfirmed: boolean, blocking: boolean): OperationWarning[] {
+  const out: OperationWarning[] = []
+  if (check.basis === 'unavailable') {
+    out.push(warning(
+      'DIVIDEND_EQUITY_UNCHECKED',
+      'Det fria egna kapitalet kunde inte kontrolleras: det finns ingen balansräkning före beslutet här, varken ett tidigare räkenskapsår med bokföring eller ingående balanser. Utdelningen kan inte bokföras förrän den finns (17 kap. 3 § ABL).',
+      'Free equity could not be checked: no balance sheet before the decision is in the books, neither an earlier fiscal year with bookkeeping nor opening balances. The dividend cannot be booked until there is one (ABL 17:3).',
+    ))
+  } else {
+    if (!check.adopted_on && !check.fiscal_period_id) {
+      out.push(warning(
+        'DIVIDEND_BALANCE_SHEET_NOT_ADOPTED',
+        `Beloppsspärren bygger på de ingående balanserna, balansräkningen per ${check.balance_date}. Utdelning får bara ske på grundval av en fastställd balansräkning: kontrollera att den är fastställd (17 kap. 3 § ABL).`,
+        `The limit rests on the opening balances, the balance sheet at ${check.balance_date}. A dividend rests on an adopted balance sheet: check that it was adopted (ABL 17:3).`,
+      ))
+    } else if (!check.adopted_on) {
+      out.push(warning(
+        'DIVIDEND_BALANCE_SHEET_NOT_ADOPTED',
+        `Inget datum för årsstämman är registrerat för räkenskapsåret som slutade ${check.balance_date}. Utdelning får bara ske på grundval av en fastställd balansräkning (17 kap. 3 § ABL).`,
+        `No årsstämma date is recorded for the fiscal year ending ${check.balance_date}. A dividend rests on an adopted balance sheet (ABL 17:3).`,
+      ))
+    }
+    if (check.exceeds && !blocking) {
+      out.push(warning(
+        'DIVIDEND_EXCEEDS_FREE_EQUITY',
+        `Utdelningen (${check.amount} kr) överstiger det fria egna kapitalet som finns kvar (${check.available} kr). Den kan inte bokföras (17 kap. 3 § ABL).`,
+        `The dividend (${check.amount} kr) exceeds the free equity left (${check.available} kr). It cannot be booked (ABL 17:3).`,
+      ))
+    }
+  }
+  if (!prudenceConfirmed) {
+    out.push(warning(
+      'DIVIDEND_PRUDENCE_UNCONFIRMED',
+      'Bekräfta att utdelningen är försvarlig med hänsyn till bolagets kapitalbehov, likviditet och ställning (försiktighetsregeln, 17 kap. 3 § andra stycket ABL).',
+      'Confirm the dividend is justifiable given the company\'s capital needs, liquidity and position (prudence rule, ABL 17:3 second paragraph).',
+    ))
+  }
+  return out
+}
+
+/** The recipients resident abroad (kupongskatt, foreign-holders.ts), with their names. */
+function foreignRecipients(rows: readonly DistributionRecord[], parties: Map<string, RegisterParty>): Array<{ party_id: string; name: string }> {
+  return rows.filter((r) => isForeignHolder(parties.get(r.party_id))).map((r) => ({ party_id: r.party_id, name: parties.get(r.party_id)?.name ?? '' }))
+}
+
+function foreignRefusal(foreign: ReadonlyArray<{ party_id: string; name: string }>): Extract<OperationOutcome<never>, { ok: false }> {
+  return { ok: false, code: 'DIVIDEND_FOREIGN_HOLDER', details: { party_ids: foreign.map((f) => f.party_id) }, messageSv: kupongskattMessageSv(foreign.map((f) => f.name)) }
+}
+
+function identityWarnings(rows: readonly DistributionRecord[], parties: Map<string, RegisterParty>): OperationWarning[] {
+  const foreign = foreignRecipients(rows, parties)
+  const out: OperationWarning[] = foreign.length > 0
+    ? [warning(
+        'DIVIDEND_FOREIGN_HOLDER',
+        kupongskattMessageSv(foreign.map((f) => f.name)),
+        `${foreign.length} recipient(s) are resident abroad: the dividend carries kupongskatt (30 percent, withheld at the payout), which NoNox does not handle yet, so it cannot be booked here.`,
+      )]
+    : []
+  const missing = rows.filter((r) => parties.get(r.party_id)?.kind === 'person' && !parties.get(r.party_id)?.personnummer_masked && !isForeignHolder(parties.get(r.party_id)))
+  if (missing.length === 0) return out
+  return [...out, warning(
+    'DIVIDEND_HOLDER_IDENTITY_MISSING',
+    `${missing.length === 1 ? 'En mottagare' : `${missing.length} mottagare`} saknar personnummer. Lägg till det under Aktiebok innan kontrolluppgiften KU31 skapas.`,
+    `${missing.length} recipient(s) have no personnummer. Add it under Aktiebok before the KU31 file is made.`,
+  )]
+}
+
+function previewHolders(rows: readonly DistributionRecord[], parties: Map<string, RegisterParty>) {
+  return rows.map((r) => {
+    const p = parties.get(r.party_id)
+    return {
+      party_id: r.party_id,
+      name: p?.name ?? '',
+      kind: p?.kind ?? 'person',
+      identity: p ? (p.kind === 'company' ? p.org_number : p.personnummer_masked) : null,
+      share_count: r.share_count,
+      amount: r.amount,
+    }
+  })
+}
+
+/**
+ * ABL 18:1 second paragraph: the stämma may decide a larger dividend than
+ * the board proposed or approved only under a duty in the bolagsordning or
+ * on a minority's demand (18:11). The bound read here is the board's
+ * proposal recorded with the årsredovisning of the year the årsstämma
+ * adopts (arsredovisning_narratives.proposed_dividend of the year the
+ * decision rests on), for every dividend that årsstämma decides together.
+ * No proposal recorded, no check; 0 counts as none, since the årsredovisning
+ * saves 0 for a field left empty. Answers the refusal, or null.
+ */
+async function aboveBoardProposal(
+  ctx: OperationContext,
+  dividend: { id: string | null; decided_on: string; decided_by: DividendDecidedBy; total: number },
+  check: FreeEquityCheck,
+): Promise<Extract<OperationOutcome<never>, { ok: false }> | null> {
+  if (dividend.decided_by !== 'arsstamma' || !check.fiscal_period_id) return null
+  const { data, error } = await ctx.supabase
+    .from('arsredovisning_narratives')
+    .select('proposed_dividend')
+    .eq('company_id', ctx.companyId)
+    .eq('fiscal_period_id', check.fiscal_period_id)
+    .maybeSingle()
+  if (error) throw new Error(`arsredovisning_narratives read failed: ${error.message}`)
+  const proposed = roundOre(Number((data as { proposed_dividend: number | string | null } | null)?.proposed_dividend ?? 0))
+  if (!(proposed > 0)) return null
+  const same = await ctx.supabase
+    .from('dividends')
+    .select('id, total_amount, status')
+    .eq('company_id', ctx.companyId)
+    .eq('decided_by', 'arsstamma')
+    .eq('decided_on', dividend.decided_on)
+  if (same.error) throw new Error(`dividends read failed: ${same.error.message}`)
+  const others = ((same.data ?? []) as Array<{ id: string; total_amount: number | string; status: string }>)
+    .filter((d) => d.status !== 'cancelled' && d.id !== dividend.id)
+    .map((d) => Number(d.total_amount))
+  const decided = sumOre([dividend.total, ...others])
+  if (decided <= proposed) return null
+  return {
+    ok: false,
+    code: 'DIVIDEND_ABOVE_BOARD_PROPOSAL',
+    details: { proposed_dividend: proposed, decided_total: decided, fiscal_period_id: check.fiscal_period_id },
+    messageSv: `Årsstämman beslutade ${decided} kr i utdelning, mer än styrelsens förslag i årsredovisningen (${proposed} kr). Stämman får besluta om mer än styrelsen föreslagit eller godkänt bara om bolagsordningen kräver det eller en minoritet begärt det (18 kap. 1 och 11 §§ ABL). Har styrelsen godkänt det högre beloppet, ändra förslaget i årsredovisningen först.`,
+  }
+}
+
+function equitySummary(check: FreeEquityCheck) {
+  return {
+    basis: check.basis,
+    balance_date: check.balance_date,
+    adopted_on: check.adopted_on,
+    free_equity: check.free_equity,
+    later_transfers: check.later_transfers,
+    available: check.available,
+    exceeds: check.exceeds,
+  }
+}
+
+async function replaceDistributions(ctx: OperationContext, dividendId: string, rows: readonly DistributionRecord[]): Promise<void> {
+  const { error: deleteError } = await ctx.supabase.from('dividend_distributions').delete().eq('company_id', ctx.companyId).eq('dividend_id', dividendId)
+  if (deleteError) throw new Error(`dividend_distributions delete failed: ${deleteError.message}`)
+  // One insert per holder, as a literal row the schema guard can check (a company has few holders).
+  for (const r of rows) {
+    const { error } = await ctx.supabase.from('dividend_distributions').insert({
+      company_id: ctx.companyId,
+      dividend_id: dividendId,
+      party_id: r.party_id,
+      share_count: r.share_count,
+      amount: r.amount,
+      by_class: r.by_class,
+    })
+    if (error) throw new Error(`dividend_distributions insert failed: ${error.message}`)
+  }
+}
+
+/**
+ * Whether a conditional update (status still where the caller found it)
+ * moved the row: the claim that keeps two approvals from both posting.
+ * False when another call got there first.
+ */
+function claimed(result: { data: unknown; error: { message: string } | null }): boolean {
+  if (result.error) throw new Error(`dividends update failed: ${result.error.message}`)
+  return Array.isArray(result.data) && result.data.length > 0
+}
+
+/** A released claim (its posting failed, no verifikat id written) only logs when the release itself fails. */
+function released(ctx: OperationContext, dividendId: string, result: { error: { message: string } | null }): void {
+  if (result.error) ctx.log.error('[bolaget] dividend claim not released', new Error(result.error.message), { companyId: ctx.companyId, dividendId })
+}
+
+// ── Create ───────────────────────────────────────────────────────────
+
+export interface DividendInput {
+  decided_on: string
+  decided_by: DividendDecidedBy
+  decision_id?: string | null
+  document_id?: string | null
+  /** One of the two: the amount per share (ABL 18:3), or a total to split. */
+  amount_per_share?: number | null
+  total_amount?: number | null
+  /** The classes the dividend is paid on; all when empty. */
+  share_class_ids?: string[] | null
+  record_date_basis?: RecordDateBasis | null
+  /** Required when the basis is 'other'. */
+  record_date?: string | null
+  /** The betalningsdag (ABL 18:3); the decision day when absent. */
+  payment_date?: string | null
+  prudence_confirmed?: boolean | null
+  note?: string | null
+}
+
+export interface DividendCreated {
+  dividend_id: string
+  status: DividendStatus
+  total_amount: number
+  record_date: string
+  payment_date: string
+  distributions: Array<{ party_id: string; share_count: number; amount: number }>
+}
+
+export function resolveDividendDates(input: Pick<DividendInput, 'decided_on' | 'payment_date' | 'record_date_basis' | 'record_date'>):
+  | { ok: true; paymentDate: string; recordDate: string; basis: RecordDateBasis }
+  | { ok: false; messageSv: string } {
+  const paymentDate = input.payment_date ?? input.decided_on
+  if (paymentDate < input.decided_on) return { ok: false, messageSv: 'Betalningsdagen kan inte ligga före beslutsdagen.' }
+  const basis: RecordDateBasis = input.record_date_basis ?? 'decision_date'
+  if (basis === 'other' && !input.record_date) return { ok: false, messageSv: 'Ange vilken dag som avgör vem som får utdelningen.' }
+  const recordDate = basis === 'decision_date' ? input.decided_on : basis === 'payment_date' ? paymentDate : input.record_date!
+  return { ok: true, paymentDate, recordDate, basis }
+}
+
+export async function createDividend(ctx: OperationContext, input: DividendInput, { dryRun }: { dryRun: boolean }): Promise<OperationOutcome<DividendCreated>> {
+  const today = todayIsoStockholm()
+  if (input.decided_on > today) return { ok: false, code: 'BOLAGET_DATES_INVALID', messageSv: 'Beslutsdagen kan inte ligga i framtiden.' }
+  const hasPerShare = typeof input.amount_per_share === 'number'
+  const hasTotal = typeof input.total_amount === 'number'
+  if (hasPerShare === hasTotal) {
+    return { ok: false, code: 'VALIDATION_ERROR', messageSv: 'Ange antingen belopp per aktie eller ett totalbelopp.' }
+  }
+  const dates = resolveDividendDates(input)
+  if (!dates.ok) return { ok: false, code: 'BOLAGET_DATES_INVALID', messageSv: dates.messageSv }
+  const shareClassIds = input.share_class_ids && input.share_class_ids.length > 0 ? [...new Set(input.share_class_ids)] : null
+
+  const split = await splitFromRegister(ctx, {
+    recordDate: dates.recordDate,
+    decidedOn: input.decided_on,
+    paymentDate: dates.paymentDate,
+    shareClassIds,
+    amountPerShare: hasPerShare ? input.amount_per_share! : null,
+    total: hasTotal ? input.total_amount! : null,
+  })
+  if (split.isAvstamningsbolag) return { ok: false, code: 'SHARE_REGISTER_AVSTAMNINGSBOLAG' }
+  if (split.rows.length === 0 || split.total <= 0) return { ok: false, code: 'DIVIDEND_NO_HOLDERS' }
+
+  const check = await checkFreeEquity(ctx.supabase, ctx.companyId, input.decided_on, split.total)
+  const aboveProposal = await aboveBoardProposal(ctx, { id: null, decided_on: input.decided_on, decided_by: input.decided_by, total: split.total }, check)
+  if (aboveProposal) return aboveProposal
+  const warnings = [
+    ...split.warnings,
+    ...equityWarnings(check, input.prudence_confirmed === true, false),
+    ...identityWarnings(split.rows, split.parties),
+  ]
+  if (input.decided_by === 'extra_stamma') {
+    warnings.push(warning(
+      'DIVIDEND_EXTRA_STAMMA_REGISTRATION',
+      'Ett beslut om utdelning på en extra bolagsstämma ska genast anmälas till Bolagsverket för registrering (18 kap. 10 § ABL).',
+      'A dividend decided at an extra general meeting is filed with Bolagsverket for registration at once (ABL 18:10).',
+    ))
+  }
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      preview: {
+        decided_on: input.decided_on,
+        decided_by: input.decided_by,
+        record_date: dates.recordDate,
+        record_date_basis: dates.basis,
+        payment_date: dates.paymentDate,
+        register_as_of: split.asOf,
+        amount_per_share: split.amountPerShare,
+        total_amount: split.total,
+        total_shares: split.totalShares,
+        holders: previewHolders(split.rows, split.parties),
+        equity: equitySummary(check),
+        warnings: warnings.map((w) => w.message_sv),
+      },
+    }
+  }
+
+  const { data, error } = await ctx.supabase
+    .from('dividends')
+    .insert({
+      company_id: ctx.companyId,
+      decided_on: input.decided_on,
+      decided_by: input.decided_by,
+      decision_id: input.decision_id ?? null,
+      document_id: input.document_id ?? null,
+      origin: 'register',
+      share_class_ids: shareClassIds,
+      amount_per_share: split.amountPerShare,
+      total_amount: split.total,
+      record_date: dates.recordDate,
+      record_date_basis: dates.basis,
+      payment_date: dates.paymentDate,
+      prudence_confirmed: input.prudence_confirmed === true,
+      equity_check: equitySummary(check),
+      status: 'decided',
+      note: input.note?.trim() || null,
+      created_by: ctx.userId,
+    })
+    .select('id')
+    .single()
+  if (error) throw new Error(`dividends insert failed: ${error.message}`)
+  const dividendId = (data as { id: string }).id
+  await replaceDistributions(ctx, dividendId, split.rows)
+
+  if (input.decided_by === 'extra_stamma') {
+    await upsertCapitalDeadline(ctx, {
+      sourceKey: `bolaget:dividend:${dividendId}:registration`,
+      title: 'Anmäl utdelningsbeslutet från extra bolagsstämma till Bolagsverket',
+      dueOn: input.decided_on,
+      priority: 'important',
+      notes: `Utdelning beslutad på extra bolagsstämma ${input.decided_on}. Beslutet ska genast anmälas för registrering (18 kap. 10 § ABL).`,
+    })
+  }
+
+  return {
+    ok: true,
+    data: {
+      dividend_id: dividendId,
+      status: 'decided',
+      total_amount: split.total,
+      record_date: dates.recordDate,
+      payment_date: dates.paymentDate,
+      distributions: split.rows.map((r) => ({ party_id: r.party_id, share_count: r.share_count, amount: r.amount })),
+    },
+    created: true,
+    ...(warnings.length > 0 ? { warnings } : {}),
+  }
+}
+
+// ── Book the decision ────────────────────────────────────────────────
+
+/** 2098 while it holds the result the dividend is taken from (before the stämma moved it to 2091), else 2091. */
+export async function chooseSourceAccount(supabase: SupabaseClient, companyId: string, decidedOn: string, total: number): Promise<DividendSourceAccount> {
+  const periodId = await findFiscalPeriod(supabase, companyId, decidedOn)
+  if (!periodId) return '2091'
+  const tb = await generateTrialBalance(supabase, companyId, periodId, { closingEntry: 'include', toDate: decidedOn })
+  const row = tb.rows.find((r) => r.account_number === '2098')
+  const credit = row ? roundOre(row.closing_credit - row.closing_debit) : 0
+  return credit >= roundOre(total) ? '2098' : '2091'
+}
+
+export interface BookDividendInput {
+  dividend_id: string
+  source_account?: DividendSourceAccount | null
+  /** Confirms the prudence assessment (ABL 17:3 second paragraph) at booking. */
+  prudence_confirmed?: boolean | null
+}
+
+export interface DividendBooked {
+  dividend_id: string
+  status: DividendStatus
+  decision_entry_id: string
+  source_account: DividendSourceAccount
+  total_amount: number
+}
+
+export async function bookDividend(ctx: OperationContext, input: BookDividendInput, { dryRun }: { dryRun: boolean }): Promise<OperationOutcome<DividendBooked>> {
+  const dividend = await loadDividend(ctx.supabase, ctx.companyId, input.dividend_id)
+  if (!dividend) return { ok: false, code: 'DIVIDEND_NOT_FOUND' }
+  if (dividend.status !== 'decided') return { ok: false, code: 'DIVIDEND_STATUS_INVALID', details: { status: dividend.status } }
+
+  let rows: DistributionRecord[] = (await loadDistributions(ctx.supabase, ctx.companyId, [dividend.id])).get(dividend.id) ?? []
+  let total = dividend.total_amount
+  let parties = new Map<string, RegisterParty>()
+  const warnings: OperationWarning[] = []
+  if (dividend.origin === 'register') {
+    const split = await splitFromRegister(ctx, {
+      recordDate: dividend.record_date,
+      decidedOn: dividend.decided_on,
+      paymentDate: dividend.payment_date,
+      shareClassIds: dividend.share_class_ids,
+      amountPerShare: dividend.amount_per_share,
+      total: dividend.amount_per_share === null ? dividend.total_amount : null,
+    })
+    if (split.rows.length === 0) return { ok: false, code: 'DIVIDEND_NO_HOLDERS' }
+    rows = split.rows
+    total = split.total
+    parties = split.parties
+    warnings.push(...split.warnings)
+  } else {
+    parties = await loadRegisterParties(ctx.companyId, rows.map((r) => r.party_id))
+  }
+
+  // Kupongskatt is not handled: a dividend that reaches a holder resident abroad is not booked here.
+  const foreign = foreignRecipients(rows, parties)
+  if (foreign.length > 0) return foreignRefusal(foreign)
+
+  const check = await checkFreeEquity(ctx.supabase, ctx.companyId, dividend.decided_on, total, dividend.id)
+  if (check.basis === 'unavailable') return { ok: false, code: 'CAPITAL_EQUITY_UNCHECKED', details: { balance_date: check.balance_date } }
+  const aboveProposal = await aboveBoardProposal(ctx, { id: dividend.id, decided_on: dividend.decided_on, decided_by: dividend.decided_by, total }, check)
+  if (aboveProposal) return aboveProposal
+  if (check.exceeds) {
+    return {
+      ok: false,
+      code: 'DIVIDEND_EXCEEDS_FREE_EQUITY',
+      details: { amount: check.amount, available: check.available, free_equity: check.free_equity, later_transfers: check.later_transfers, balance_date: check.balance_date },
+    }
+  }
+  const prudence = dividend.prudence_confirmed || input.prudence_confirmed === true
+  warnings.push(...equityWarnings(check, prudence, true), ...identityWarnings(rows, parties))
+
+  const source = input.source_account ?? (await chooseSourceAccount(ctx.supabase, ctx.companyId, dividend.decided_on, total))
+  const lines = dividendDecisionLines(source, total)
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      preview: {
+        dividend_id: dividend.id,
+        entry_date: dividend.decided_on,
+        source_account: source,
+        total_amount: total,
+        lines: lines.map((l) => ({ account_number: l.account_number, debit: l.debit_amount, credit: l.credit_amount })),
+        holders: previewHolders(rows, parties),
+        equity: equitySummary(check),
+        warnings: warnings.map((w) => w.message_sv),
+      },
+    }
+  }
+
+  // The split as booked: refreshed from the register while the dividend is still decided.
+  if (dividend.origin === 'register') await replaceDistributions(ctx, dividend.id, rows)
+  // Claim the step before posting, so two approvals racing each other cannot both post.
+  const booking = await ctx.supabase
+    .from('dividends')
+    .update({ status: 'booked', source_account: source, total_amount: total, prudence_confirmed: prudence, equity_check: equitySummary(check) })
+    .eq('company_id', ctx.companyId)
+    .eq('id', dividend.id)
+    .eq('status', 'decided')
+    .select('id')
+  if (!claimed(booking)) return { ok: false, code: 'DIVIDEND_STATUS_INVALID' }
+  let entry: { id: string }
+  try {
+    entry = await postCapitalEntry({
+      supabase: ctx.supabase,
+      companyId: ctx.companyId,
+      userId: ctx.userId,
+      entryDate: dividend.decided_on,
+      description: `Beslutad utdelning ${dividend.decided_on}`,
+      lines,
+      category: 'owner.transfer',
+      pendingOperationId: ctx.pendingOperationId ?? null,
+    })
+  } catch (error) {
+    // Nothing was posted: release the claim, then let the engine's refusal (a locked period, a closed year) reach the caller.
+    released(
+      ctx,
+      dividend.id,
+      await ctx.supabase
+        .from('dividends')
+        .update({ status: 'decided' })
+        .eq('company_id', ctx.companyId)
+        .eq('id', dividend.id)
+        .eq('status', 'booked')
+        .is('decision_entry_id', null),
+    )
+    throw error
+  }
+  const { error } = await ctx.supabase
+    .from('dividends')
+    .update({ decision_entry_id: entry.id })
+    .eq('company_id', ctx.companyId)
+    .eq('id', dividend.id)
+  if (error) {
+    ctx.log.error('[bolaget] dividend booked but not marked', new Error(error.message), { companyId: ctx.companyId, dividendId: dividend.id })
+    return { ok: false, code: 'DIVIDEND_UPDATE_FAILED', partialPostedIds: { decision_entry_id: entry.id } }
+  }
+  await syncKu31Deadline(ctx, Number(dividend.payment_date.slice(0, 4)))
+  return {
+    ok: true,
+    data: { dividend_id: dividend.id, status: 'booked', decision_entry_id: entry.id, source_account: source, total_amount: total },
+    ...(warnings.length > 0 ? { warnings } : {}),
+  }
+}
+
+// ── Pay ──────────────────────────────────────────────────────────────
+
+export interface PayDividendInput {
+  dividend_id: string
+  /** The day the money left; the betalningsdag when absent. */
+  paid_on?: string | null
+  /** The bank account the payout is booked from (19xx). */
+  bank_account?: string | null
+  /** A payout verifikat already booked (D 2898 / K bank): linked, nothing new is booked. */
+  journal_entry_id?: string | null
+  /**
+   * Book a new payout although a posted verifikat not linked to any dividend
+   * already debits 2898 with the dividend's amount (dividendPayoutCandidates).
+   * Without it such a payout is refused: the bank feed booked it already.
+   */
+  book_new?: boolean | null
+}
+
+export interface DividendPaid {
+  dividend_id: string
+  status: DividendStatus
+  payout_entry_id: string
+  paid_on: string
+  linked: boolean
+}
+
+interface PayoutLine {
+  journal_entry_id: string
+  account_number: string
+  debit_amount: number | string
+  journal_entries: { id: string; voucher_series: string | null; voucher_number: number | null; entry_date: string; description: string | null }
+}
+
+/**
+ * The 2898 lines of posted verifikat of this company, read entry first
+ * (lib/bookkeeping/entry-lines.ts). A storno is never a payout: the storno
+ * of a decision debits 2898 too.
+ */
+async function payoutLines(
+  supabase: SupabaseClient,
+  companyId: string,
+  filter: { entryId: string } | { from: string; to: string },
+): Promise<PayoutLine[]> {
+  return fetchEntryLines<PayoutLine>({
+    supabase,
+    entryColumns: 'id, voucher_series, voucher_number, entry_date, description',
+    lineColumns: 'journal_entry_id, account_number, debit_amount',
+    filterEntries: (q) => {
+      const base = q.eq('company_id', companyId).eq('status', 'posted').neq('source_type', 'storno')
+      return 'entryId' in filter ? base.eq('id', filter.entryId) : base.gte('entry_date', filter.from).lte('entry_date', filter.to)
+    },
+    filterLines: (q) => q.eq('account_number', DIVIDEND_LIABILITY_ACCOUNT),
+  })
+}
+
+/** The 2898 debit of a posted verifikat of this company and its date, or null when it is not one. */
+async function payoutEntry(supabase: SupabaseClient, companyId: string, entryId: string): Promise<{ debit: number; entry_date: string } | null> {
+  const lines = await payoutLines(supabase, companyId, { entryId })
+  if (lines.length === 0) return null
+  return { debit: sumOre(lines.map((l) => Number(l.debit_amount))), entry_date: lines[0]!.journal_entries?.entry_date ?? '' }
+}
+
+/** Verifikat a dividend in the register that is not cancelled already names: its decision and its payout. */
+async function linkedEntryIds(supabase: SupabaseClient, companyId: string): Promise<Set<string>> {
+  const { data, error } = await supabase
+    .from('dividends')
+    .select('id, status, decision_entry_id, payout_entry_id')
+    .eq('company_id', companyId)
+    .or('decision_entry_id.not.is.null,payout_entry_id.not.is.null')
+  if (error) throw new Error(`dividends read failed: ${error.message}`)
+  const out = new Set<string>()
+  for (const d of (data ?? []) as Array<{ status: string; decision_entry_id: string | null; payout_entry_id: string | null }>) {
+    if (d.status === 'cancelled') continue
+    if (d.decision_entry_id) out.add(d.decision_entry_id)
+    if (d.payout_entry_id) out.add(d.payout_entry_id)
+  }
+  return out
+}
+
+/**
+ * Whether another dividend that is not cancelled already names this
+ * verifikat as its decision or payout: one verifikat is one dividend's, or
+ * KU31 reports the same money twice. The unique indexes on
+ * dividends.payout_entry_id and decision_entry_id hold the same line.
+ */
+async function entryTaken(supabase: SupabaseClient, companyId: string, entryId: string, exceptDividendId: string | null): Promise<boolean> {
+  const { data, error } = await supabase
+    .from('dividends')
+    .select('id, status')
+    .eq('company_id', companyId)
+    .or(`decision_entry_id.eq.${entryId},payout_entry_id.eq.${entryId}`)
+  if (error) throw new Error(`dividends read failed: ${error.message}`)
+  return ((data ?? []) as Array<{ id: string; status: string }>).some((d) => d.status !== 'cancelled' && d.id !== exceptDividendId)
+}
+
+/** A write the unique index on the dividend's verifikat refused. */
+function isEntryTakenError(error: { code?: string; message?: string } | null): boolean {
+  return error?.code === '23505'
+}
+
+/** Posted 2898 payouts between two days that no dividend in the register names yet, one per verifikat. */
+async function unlinkedPayouts(supabase: SupabaseClient, companyId: string, from: string, to: string): Promise<LedgerPayout[]> {
+  const [lines, taken] = await Promise.all([payoutLines(supabase, companyId, { from, to }), linkedEntryIds(supabase, companyId)])
+  const byEntry = new Map<string, LedgerPayout>()
+  for (const line of lines) {
+    if (taken.has(line.journal_entry_id)) continue
+    const entry = line.journal_entries
+    const current = byEntry.get(line.journal_entry_id) ?? {
+      journal_entry_id: line.journal_entry_id,
+      voucher: formatVoucher(entry ?? {}),
+      entry_date: entry?.entry_date ?? '',
+      description: entry?.description ?? '',
+      amount: 0,
+    }
+    current.amount = roundOre(current.amount + Number(line.debit_amount))
+    byEntry.set(line.journal_entry_id, current)
+  }
+  return [...byEntry.values()].filter((p) => p.amount > 0).sort((a, b) => a.entry_date.localeCompare(b.entry_date))
+}
+
+/**
+ * The payout verifikat already in the ledger for a booked dividend: posted
+ * from the decision day on, debiting 2898 with exactly the dividend's
+ * amount, named by no dividend yet. What the bank feed's "Utbetald
+ * utdelning" books; the payout step offers to link it instead of booking a
+ * second payout.
+ */
+export async function dividendPayoutCandidates(supabase: SupabaseClient, companyId: string, dividend: Pick<DividendRow, 'decided_on' | 'total_amount'>): Promise<LedgerPayout[]> {
+  const payouts = await unlinkedPayouts(supabase, companyId, dividend.decided_on, todayIsoStockholm())
+  return payouts.filter((p) => p.amount === roundOre(dividend.total_amount))
+}
+
+export async function payDividend(ctx: OperationContext, input: PayDividendInput, { dryRun }: { dryRun: boolean }): Promise<OperationOutcome<DividendPaid>> {
+  const dividend = await loadDividend(ctx.supabase, ctx.companyId, input.dividend_id)
+  if (!dividend) return { ok: false, code: 'DIVIDEND_NOT_FOUND' }
+  if (dividend.status !== 'booked') return { ok: false, code: 'DIVIDEND_STATUS_INVALID', details: { status: dividend.status } }
+  const datesInvalid = (paidOn: string): OperationOutcome<DividendPaid> | null => {
+    if (paidOn > todayIsoStockholm()) return { ok: false, code: 'BOLAGET_DATES_INVALID', messageSv: 'Utbetalningsdagen kan inte ligga i framtiden.' }
+    if (paidOn < dividend.decided_on) return { ok: false, code: 'BOLAGET_DATES_INVALID', messageSv: 'Utbetalningen kan inte ligga före beslutet.' }
+    return null
+  }
+  const warnings: OperationWarning[] = []
+
+  if (input.journal_entry_id) {
+    const payout = await payoutEntry(ctx.supabase, ctx.companyId, input.journal_entry_id)
+    if (payout === null || payout.debit <= 0) return { ok: false, code: 'DIVIDEND_PAYOUT_ENTRY_INVALID' }
+    // The money left the day the linked verifikat says, unless stated.
+    const paidOn = input.paid_on ?? (payout.entry_date || dividend.payment_date)
+    const invalid = datesInvalid(paidOn)
+    if (invalid) return invalid
+    const debit = payout.debit
+    if (await entryTaken(ctx.supabase, ctx.companyId, input.journal_entry_id, dividend.id)) return { ok: false, code: 'DIVIDEND_ENTRY_TAKEN' }
+    if (roundOre(debit) !== roundOre(dividend.total_amount)) {
+      warnings.push(warning(
+        'DIVIDEND_PAYOUT_AMOUNT_DIFFERS',
+        `Verifikatet debiterar 2898 med ${debit} kr, utdelningen är ${dividend.total_amount} kr. Kontrollera att hela utdelningen är utbetald.`,
+        `The verifikat debits 2898 by ${debit} kr; the dividend is ${dividend.total_amount} kr. Check the whole dividend was paid.`,
+      ))
+    }
+    if (dryRun) {
+      return { ok: true, dryRun: true, preview: { dividend_id: dividend.id, paid_on: paidOn, link_entry_id: input.journal_entry_id, total_amount: dividend.total_amount, debit_2898: debit, warnings: warnings.map((w) => w.message_sv) } }
+    }
+    const link = await ctx.supabase
+      .from('dividends')
+      .update({ status: 'paid', paid_on: paidOn, payout_entry_id: input.journal_entry_id })
+      .eq('company_id', ctx.companyId)
+      .eq('id', dividend.id)
+      .eq('status', 'booked')
+      .select('id')
+    if (isEntryTakenError(link.error)) return { ok: false, code: 'DIVIDEND_ENTRY_TAKEN' }
+    if (!claimed(link)) return { ok: false, code: 'DIVIDEND_STATUS_INVALID' }
+    await syncKu31Deadline(ctx, Number(dividend.payment_date.slice(0, 4)))
+    return { ok: true, data: { dividend_id: dividend.id, status: 'paid', payout_entry_id: input.journal_entry_id, paid_on: paidOn, linked: true }, ...(warnings.length ? { warnings } : {}) }
+  }
+
+  const paidOn = input.paid_on ?? dividend.payment_date
+  const invalid = datesInvalid(paidOn)
+  if (invalid) return invalid
+  // The bank feed may have booked the payout already ("Utbetald utdelning", D 2898 / K bank):
+  // a second payout is booked only when the person says so.
+  if (input.book_new !== true) {
+    const candidates = await dividendPayoutCandidates(ctx.supabase, ctx.companyId, dividend)
+    if (candidates.length > 0) {
+      return {
+        ok: false,
+        code: 'DIVIDEND_PAYOUT_ALREADY_BOOKED',
+        details: { candidates: candidates.map((c) => ({ journal_entry_id: c.journal_entry_id, voucher: c.voucher, entry_date: c.entry_date, amount: c.amount })) },
+        messageSv: `Utbetalningen finns redan bokförd i ${candidates.map((c) => `${c.voucher} (${c.entry_date})`).join(', ')}. Koppla det verifikatet i stället för att bokföra en ny utbetalning.`,
+      }
+    }
+  }
+  // A payout booked here is the gross amount: with a holder resident abroad kupongskatt would be withheld from it.
+  const split = (await loadDistributions(ctx.supabase, ctx.companyId, [dividend.id])).get(dividend.id) ?? []
+  const foreign = foreignRecipients(split, await loadRegisterParties(ctx.companyId, split.map((r) => r.party_id)))
+  if (foreign.length > 0) return foreignRefusal(foreign)
+  const bank = input.bank_account ?? (await resolvePrimaryBankAccount(ctx.supabase, ctx.companyId, ctx.log))
+  const lines = dividendPayoutLines(bank, dividend.total_amount)
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      preview: {
+        dividend_id: dividend.id,
+        paid_on: paidOn,
+        total_amount: dividend.total_amount,
+        lines: lines.map((l) => ({ account_number: l.account_number, debit: l.debit_amount, credit: l.credit_amount })),
+        warnings: [],
+      },
+    }
+  }
+  const payout = await ctx.supabase
+    .from('dividends')
+    .update({ status: 'paid', paid_on: paidOn })
+    .eq('company_id', ctx.companyId)
+    .eq('id', dividend.id)
+    .eq('status', 'booked')
+    .select('id')
+  if (!claimed(payout)) return { ok: false, code: 'DIVIDEND_STATUS_INVALID' }
+  let entry: { id: string }
+  try {
+    entry = await postCapitalEntry({
+      supabase: ctx.supabase,
+      companyId: ctx.companyId,
+      userId: ctx.userId,
+      entryDate: paidOn,
+      description: `Utbetald utdelning (beslut ${dividend.decided_on})`,
+      lines,
+      category: 'owner.transfer',
+      pendingOperationId: ctx.pendingOperationId ?? null,
+    })
+  } catch (error) {
+    released(
+      ctx,
+      dividend.id,
+      await ctx.supabase
+        .from('dividends')
+        .update({ status: 'booked', paid_on: null })
+        .eq('company_id', ctx.companyId)
+        .eq('id', dividend.id)
+        .eq('status', 'paid')
+        .is('payout_entry_id', null),
+    )
+    throw error
+  }
+  const { error } = await ctx.supabase
+    .from('dividends')
+    .update({ payout_entry_id: entry.id })
+    .eq('company_id', ctx.companyId)
+    .eq('id', dividend.id)
+  if (error) {
+    ctx.log.error('[bolaget] dividend payout booked but not marked', new Error(error.message), { companyId: ctx.companyId, dividendId: dividend.id })
+    return { ok: false, code: 'DIVIDEND_UPDATE_FAILED', partialPostedIds: { payout_entry_id: entry.id } }
+  }
+  await syncKu31Deadline(ctx, Number(dividend.payment_date.slice(0, 4)))
+  return { ok: true, data: { dividend_id: dividend.id, status: 'paid', payout_entry_id: entry.id, paid_on: paidOn, linked: false } }
+}
+
+// ── Cancel ───────────────────────────────────────────────────────────
+
+export interface CancelDividendInput {
+  dividend_id: string
+}
+
+export interface DividendCancelled {
+  dividend_id: string
+  status: DividendStatus
+  /** The storno of the decision verifikat; null when nothing was booked. */
+  decision_reversal_entry_id: string | null
+  /** The storno of the payout verifikat; null when nothing was paid. */
+  payout_reversal_entry_id: string | null
+}
+
+interface EntryState {
+  id: string
+  status: string
+  reversed_by_id: string | null
+  voucher_series: string | null
+  voucher_number: number | null
+  entry_date: string
+}
+
+async function entryStates(supabase: SupabaseClient, companyId: string, ids: string[]): Promise<Map<string, EntryState>> {
+  const { data, error } = await supabase
+    .from('journal_entries')
+    .select('id, status, reversed_by_id, voucher_series, voucher_number, entry_date')
+    .eq('company_id', companyId)
+    .in('id', ids)
+  if (error) throw new Error(`journal_entries read failed: ${error.message}`)
+  return new Map(((data ?? []) as EntryState[]).map((e) => [e.id, e]))
+}
+
+/** Posted rättelser of a reversed verifikat: what it was replaced with, if anything. */
+async function postedCorrectionsOf(supabase: SupabaseClient, companyId: string, entryId: string): Promise<EntryState[]> {
+  const { data, error } = await supabase
+    .from('journal_entries')
+    .select('id, status, reversed_by_id, voucher_series, voucher_number, entry_date')
+    .eq('company_id', companyId)
+    .eq('correction_of_id', entryId)
+    .eq('status', 'posted')
+  if (error) throw new Error(`journal_entries read failed: ${error.message}`)
+  return (data ?? []) as EntryState[]
+}
+
+/**
+ * Cancel a dividend. A decided one is withdrawn. A booked one from the
+ * register is undone the one way the law allows (BFL 5 kap. 5 §): the
+ * decision verifikat is reversed by storno through the engine, and the
+ * storno is recorded on the row as it moves to cancelled (the guard allows
+ * exactly that write). A paid one is refused while its payout verifikat
+ * stands: the money has left the company, so the owners repay it (ABL 17
+ * kap. 6 §) as a booking of its own, and KU31 reports what was paid. A
+ * payout recorded by mistake is reversed under Verifikationer first; the
+ * cancel then takes that storno and reverses the decision. A dividend
+ * recorded from the ledger ("who received") posted nothing of its own: its
+ * record is withdrawn and the verifikat stay as booked.
+ *
+ * A cancelled dividend leaves KU31, the K10 underlag and the fritt eget
+ * kapital check. Resumable: a verifikat reversed by an earlier attempt is
+ * taken with its storno; one already corrected by a rättelse is refused,
+ * since the rättelse would keep the dividend in the books.
+ */
+export async function cancelDividend(ctx: OperationContext, input: CancelDividendInput, { dryRun }: { dryRun: boolean }): Promise<OperationOutcome<DividendCancelled>> {
+  const dividend = await loadDividend(ctx.supabase, ctx.companyId, input.dividend_id)
+  if (!dividend) return { ok: false, code: 'DIVIDEND_NOT_FOUND' }
+  if (dividend.status === 'cancelled') return { ok: false, code: 'DIVIDEND_STATUS_INVALID', details: { status: dividend.status } }
+  const year = Number(dividend.payment_date.slice(0, 4))
+  const cancelled: DividendCancelled = { dividend_id: dividend.id, status: 'cancelled', decision_reversal_entry_id: null, payout_reversal_entry_id: null }
+
+  if (dividend.status === 'decided' || dividend.origin === 'ledger') {
+    const warnings = dividend.origin === 'ledger' && dividend.status !== 'decided'
+      ? [warning(
+          'DIVIDEND_LEDGER_RECORD_WITHDRAWN',
+          'Uppgiften om vem som fick utdelningen tas bort. Verifikaten i bokföringen ändras inte, och utbetalningen kan registreras på nytt.',
+          'The record of who received the dividend is withdrawn. The vouchers in the ledger do not change, and the payout can be recorded again.',
+        )]
+      : []
+    if (dryRun) return { ok: true, dryRun: true, preview: { dividend_id: dividend.id, status: dividend.status, reversals: [], warnings: warnings.map((w) => w.message_sv) } }
+    const result = await ctx.supabase
+      .from('dividends')
+      .update({ status: 'cancelled' })
+      .eq('company_id', ctx.companyId)
+      .eq('id', dividend.id)
+      .eq('status', dividend.status)
+      .select('id')
+    if (!claimed(result)) return { ok: false, code: 'DIVIDEND_STATUS_INVALID' }
+    if (dividend.status !== 'decided') await syncKu31Deadline(ctx, year)
+    return { ok: true, data: cancelled, ...(warnings.length > 0 ? { warnings } : {}) }
+  }
+
+  // A claim whose verifikat is not written yet is a booking in progress.
+  if (!dividend.decision_entry_id || (dividend.status === 'paid' && !dividend.payout_entry_id)) {
+    return { ok: false, code: 'DIVIDEND_STATUS_INVALID', details: { status: dividend.status }, messageSv: 'Utdelningen bokförs just nu. Försök igen om en stund.' }
+  }
+  const targets: Array<{ role: 'payout' | 'decision'; entryId: string }> = [
+    ...(dividend.status === 'paid' && dividend.payout_entry_id ? [{ role: 'payout' as const, entryId: dividend.payout_entry_id }] : []),
+    { role: 'decision', entryId: dividend.decision_entry_id },
+  ]
+  const states = await entryStates(ctx.supabase, ctx.companyId, targets.map((t) => t.entryId))
+  for (const target of targets) {
+    const state = states.get(target.entryId)
+    if (!state || (state.status !== 'posted' && state.status !== 'reversed')) return { ok: false, code: 'DIVIDEND_PAYOUT_ENTRY_INVALID', details: { journal_entry_id: target.entryId } }
+    if (target.role === 'payout' && state.status === 'posted') {
+      return {
+        ok: false,
+        code: 'DIVIDEND_PAID_NOT_CANCELLABLE',
+        details: { journal_entry_id: target.entryId },
+        messageSv: `Utdelningen är utbetald (${formatVoucher(state)}) och avbryts inte här. Ska ägarna betala tillbaka pengarna bokförs det som en återbetalning (17 kap. 6 § ABL), och KU31 redovisar det som betalades ut. Registrerades utbetalningen av misstag, återför verifikat ${formatVoucher(state)} under Verifikationer först, så kan utdelningen avbrytas.`,
+      }
+    }
+    if (state.status === 'reversed') {
+      const corrections = await postedCorrectionsOf(ctx.supabase, ctx.companyId, target.entryId)
+      if (corrections.length > 0) {
+        return {
+          ok: false,
+          code: 'DIVIDEND_CANCEL_CORRECTED',
+          details: { journal_entry_id: target.entryId, corrections: corrections.map((c) => c.id) },
+          messageSv: `Verifikat ${formatVoucher(state)} har rättats med ${corrections.map((c) => formatVoucher(c)).join(', ')}. Återför rättelsen under Verifikationer först, så kan utdelningen avbrytas.`,
+        }
+      }
+    }
+  }
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      preview: {
+        dividend_id: dividend.id,
+        status: dividend.status,
+        total_amount: dividend.total_amount,
+        reversals: targets.map((t) => {
+          const state = states.get(t.entryId)!
+          return { role: t.role, journal_entry_id: t.entryId, voucher: formatVoucher(state), entry_date: state.entry_date, already_reversed: state.status === 'reversed' }
+        }),
+        warnings: ['Utdelningen tas bort ur kontrolluppgiften KU31 och K10-underlaget.'],
+      },
+    }
+  }
+
+  const reversalOf = new Map<string, string>()
+  for (const target of targets) {
+    const state = states.get(target.entryId)!
+    if (state.status === 'reversed' && state.reversed_by_id) {
+      reversalOf.set(target.entryId, state.reversed_by_id)
+      continue
+    }
+    try {
+      const storno = await reverseCapitalEntry({ supabase: ctx.supabase, companyId: ctx.companyId, userId: ctx.userId, entryId: target.entryId })
+      reversalOf.set(target.entryId, storno.id)
+    } catch (error) {
+      if (!isAlreadyReversed(error)) {
+        if (reversalOf.size > 0) ctx.log.warn('[bolaget] dividend cancel stopped after a storno; calling again resumes', { companyId: ctx.companyId, dividendId: dividend.id })
+        throw error
+      }
+      const again = (await entryStates(ctx.supabase, ctx.companyId, [target.entryId])).get(target.entryId)
+      if (!again?.reversed_by_id) throw error
+      reversalOf.set(target.entryId, again.reversed_by_id)
+    }
+  }
+  const decisionReversal = reversalOf.get(dividend.decision_entry_id) ?? null
+  const payoutReversal = dividend.status === 'paid' && dividend.payout_entry_id ? reversalOf.get(dividend.payout_entry_id) ?? null : null
+  const result = await ctx.supabase
+    .from('dividends')
+    .update({ status: 'cancelled', decision_reversal_entry_id: decisionReversal, payout_reversal_entry_id: payoutReversal })
+    .eq('company_id', ctx.companyId)
+    .eq('id', dividend.id)
+    .eq('status', dividend.status)
+    .select('id')
+  if (result.error || !Array.isArray(result.data) || result.data.length === 0) {
+    ctx.log.error('[bolaget] dividend reversed but not marked cancelled', new Error(result.error?.message ?? 'no row moved'), { companyId: ctx.companyId, dividendId: dividend.id })
+    return { ok: false, code: 'DIVIDEND_UPDATE_FAILED', partialPostedIds: { ...(decisionReversal ? { decision_reversal_entry_id: decisionReversal } : {}), ...(payoutReversal ? { payout_reversal_entry_id: payoutReversal } : {}) } }
+  }
+  await syncKu31Deadline(ctx, year)
+  return { ok: true, data: { ...cancelled, decision_reversal_entry_id: decisionReversal, payout_reversal_entry_id: payoutReversal } }
+}
+
+// ── Who received (dividends booked before the aktiebok) ──────────────
+
+export interface LedgerPayout {
+  journal_entry_id: string
+  voucher: string
+  entry_date: string
+  description: string
+  amount: number
+}
+
+/**
+ * The payouts of a year in the ledger: posted verifikat that debit 2898,
+ * not yet linked to a dividend in the register (as its decision or its
+ * payout). The starting point of the "who received" step for a dividend
+ * paid before the aktiebok existed.
+ */
+export async function listLedgerDividendPayouts(supabase: SupabaseClient, companyId: string, year: number): Promise<LedgerPayout[]> {
+  return unlinkedPayouts(supabase, companyId, `${year}-01-01`, `${year}-12-31`)
+}
+
+/**
+ * Of these posted verifikat, the ones whose credits are all on eget kapital
+ * (20xx): a decision undone by hand (D 2898 / K 2098), not money paid out.
+ */
+async function equityOnlyEntries(supabase: SupabaseClient, companyId: string, entryIds: readonly string[]): Promise<Set<string>> {
+  if (entryIds.length === 0) return new Set()
+  const lines = await fetchEntryLines<{ journal_entry_id: string; account_number: string }>({
+    supabase,
+    lineColumns: 'journal_entry_id, account_number, credit_amount',
+    filterEntries: (q) => q.eq('company_id', companyId).in('id', [...entryIds]),
+    filterLines: (q) => q.gt('credit_amount', 0),
+  })
+  const credited = new Map<string, string[]>()
+  for (const line of lines) credited.set(line.journal_entry_id, [...(credited.get(line.journal_entry_id) ?? []), line.account_number])
+  return new Set([...credited].filter(([, accounts]) => accounts.length > 0 && accounts.every((a) => a.startsWith('20'))).map(([id]) => id))
+}
+
+/** The most payouts searched for a set that pays a dividend together; past it only a payout of the whole amount is matched. */
+const MAX_PAYOUTS_SEARCHED = 12
+
+/**
+ * Of these payouts (in date order), the ones that pay `amount` to the öre:
+ * one payout of the whole amount when there is one (what the pay step
+ * links), else the first set adding up to it exactly, as a dividend paid
+ * with a transfer to each holder is. None when nothing adds up: such a
+ * payout pays no dividend in the register and waits for its recipients.
+ */
+function payoutsPaying(candidates: readonly LedgerPayout[], amount: number): Set<string> {
+  const whole = candidates.find((p) => p.amount === amount)
+  if (whole) return new Set([whole.journal_entry_id])
+  if (candidates.length > MAX_PAYOUTS_SEARCHED) return new Set()
+  const search = (from: number, rest: number): LedgerPayout[] | null => {
+    for (let i = from; i < candidates.length; i++) {
+      const payout = candidates[i]!
+      if (payout.amount === rest) return [payout]
+      if (payout.amount < rest) {
+        const more = search(i + 1, roundOre(rest - payout.amount))
+        if (more) return [payout, ...more]
+      }
+    }
+    return null
+  }
+  return new Set((search(0, amount) ?? []).map((p) => p.journal_entry_id))
+}
+
+/**
+ * The payouts of a year in the ledger that KU31 still lacks the recipients
+ * of: listLedgerDividendPayouts less a decision undone by hand (only eget
+ * kapital credited) and less what a dividend in the register pays, on or
+ * after its decision day: recording recipients for those would report the
+ * same money twice. A dividend names one payout verifikat when it is marked
+ * paid, but the bank feed books one per transfer, and a dividend is often
+ * paid with a transfer to each holder: what its own verifikat (none until
+ * it is paid) leaves of its amount is paid by the payouts that add up to it.
+ * Those are matched from its decision day on, across the years since, so a
+ * transfer that paid it in an earlier year is never matched again against
+ * one of this year.
+ */
+export async function payoutsAwaitingRecipients(
+  supabase: SupabaseClient,
+  companyId: string,
+  year: number,
+  dividends: ReadonlyArray<Pick<DividendRow, 'origin' | 'status' | 'decided_on' | 'total_amount' | 'payout_entry_id'>>,
+): Promise<LedgerPayout[]> {
+  const from = `${year}-01-01`
+  const to = `${year}-12-31`
+  // A record from the ledger names its own payout and no other.
+  const register = dividends.filter((d) => d.status !== 'cancelled' && d.origin !== 'ledger' && d.decided_on <= to)
+  const since = register.reduce((earliest, d) => (d.decided_on < earliest ? d.decided_on : earliest), from)
+  const payouts = await unlinkedPayouts(supabase, companyId, since, to)
+  if (!payouts.some((p) => p.entry_date >= from)) return []
+  const undone = await equityOnlyEntries(supabase, companyId, payouts.map((p) => p.journal_entry_id))
+  let left = payouts.filter((p) => !undone.has(p.journal_entry_id))
+  for (const d of register) {
+    const candidates = left.filter((p) => p.entry_date >= d.decided_on)
+    if (candidates.length === 0) continue
+    const own = d.payout_entry_id ? await payoutEntry(supabase, companyId, d.payout_entry_id) : null
+    const unpaid = roundOre(Number(d.total_amount) - (own?.debit ?? 0))
+    if (unpaid <= 0) continue
+    const paying = payoutsPaying(candidates, unpaid)
+    left = left.filter((p) => !paying.has(p.journal_entry_id))
+  }
+  return left.filter((p) => p.entry_date >= from)
+}
+
+/** Who received a payout, as the aktiebok splits it: where "who received" starts. */
+export interface LedgerRecipientSuggestion {
+  /** The aktiebok day the split rests on: the payout's day, or today when the aktiebok has no holders on it. */
+  as_of: string
+  rows: Array<{ party_id: string; name: string; share_count: number; amount: number }>
+}
+
+export interface LedgerPayoutAwaiting extends LedgerPayout {
+  suggestion: LedgerRecipientSuggestion
+}
+
+async function suggestLedgerRecipients(ctx: OperationContext, payout: LedgerPayout): Promise<LedgerRecipientSuggestion> {
+  const on = (day: string) =>
+    splitFromRegister(ctx, { recordDate: day, decidedOn: day, paymentDate: day, shareClassIds: null, amountPerShare: null, total: payout.amount })
+  let split = await on(payout.entry_date)
+  // An aktiebok set up after the payout has no holders on its day: today's holders are the better start.
+  if (split.rows.length === 0) split = await on(todayIsoStockholm())
+  return {
+    as_of: split.asOf,
+    rows: split.rows.map((r) => ({ party_id: r.party_id, name: split.parties.get(r.party_id)?.name ?? '', share_count: r.share_count, amount: r.amount })),
+  }
+}
+
+/**
+ * The payouts of a year awaiting recipients (payoutsAwaitingRecipients),
+ * each with the split the aktiebok gives it: the payout as a total over the
+ * holders' shares, in whole öre summing to the payout (splitDividend). A
+ * suggestion the person checks and changes before it is saved; no holders
+ * gives no rows.
+ */
+export async function listPayoutsAwaitingRecipients(ctx: OperationContext, year: number): Promise<LedgerPayoutAwaiting[]> {
+  const dividends = await loadDividends(ctx.supabase, ctx.companyId)
+  const payouts = await payoutsAwaitingRecipients(ctx.supabase, ctx.companyId, year, dividends)
+  const out: LedgerPayoutAwaiting[] = []
+  for (const payout of payouts) out.push({ ...payout, suggestion: await suggestLedgerRecipients(ctx, payout) })
+  return out
+}
+
+export interface LedgerDividendInput {
+  decided_on: string
+  decided_by: DividendDecidedBy
+  /** The day the dividend was paid; the KU31 inkomstår follows it. */
+  paid_on: string
+  /** The payout verifikat in the ledger (D 2898). */
+  payout_entry_id: string
+  /** The verifikat the decision was booked with, when the ledger has one. */
+  decision_entry_id?: string | null
+  recipients: Array<PartyRef & { amount: number; share_count?: number | null }>
+  note?: string | null
+}
+
+/**
+ * Record who received a dividend the ledger already holds: the recipients
+ * and their amounts are entered by hand (names here; personnummer in the
+ * app's person form). Nothing is booked: the decision and the payout are
+ * the verifikat already posted.
+ */
+export async function recordLedgerDividend(
+  ctx: OperationContext,
+  input: LedgerDividendInput,
+  { dryRun }: { dryRun: boolean },
+): Promise<OperationOutcome<DividendCreated>> {
+  if (input.paid_on < input.decided_on) return { ok: false, code: 'BOLAGET_DATES_INVALID', messageSv: 'Utbetalningen kan inte ligga före beslutet.' }
+  if (input.paid_on > todayIsoStockholm()) return { ok: false, code: 'BOLAGET_DATES_INVALID', messageSv: 'Utbetalningsdagen kan inte ligga i framtiden.' }
+  if (input.recipients.length === 0) return { ok: false, code: 'DIVIDEND_NO_HOLDERS' }
+  const payout = await payoutEntry(ctx.supabase, ctx.companyId, input.payout_entry_id)
+  if (payout === null || payout.debit <= 0) return { ok: false, code: 'DIVIDEND_PAYOUT_ENTRY_INVALID' }
+  // The decision's verifikat is this company's too.
+  if (input.decision_entry_id && (await entryStates(ctx.supabase, ctx.companyId, [input.decision_entry_id])).size === 0) {
+    return { ok: false, code: 'JOURNAL_ENTRY_NOT_FOUND' }
+  }
+  const debit = payout.debit
+  for (const entryId of [input.payout_entry_id, input.decision_entry_id].filter((id): id is string => Boolean(id))) {
+    if (await entryTaken(ctx.supabase, ctx.companyId, entryId, null)) return { ok: false, code: 'DIVIDEND_ENTRY_TAKEN' }
+  }
+  // Checked as recorded: each amount to the öre, the distribution row it becomes.
+  const amounts = input.recipients.map((r) => roundOre(r.amount))
+  const total = sumOre(amounts)
+  if (total !== roundOre(debit)) {
+    return {
+      ok: false,
+      code: 'DIVIDEND_RECIPIENTS_MISMATCH',
+      details: { recipients_total: total, payout: debit },
+      messageSv: `Mottagarnas belopp (${total} kr) stämmer inte med utbetalningen på 2898 (${debit} kr).`,
+    }
+  }
+  if (amounts.some((a) => !(a > 0))) return { ok: false, code: 'VALIDATION_ERROR', messageSv: 'Varje mottagare ska ha ett belopp över noll.' }
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      preview: {
+        decided_on: input.decided_on,
+        paid_on: input.paid_on,
+        payout_entry_id: input.payout_entry_id,
+        total_amount: total,
+        recipients: input.recipients.map((r) => ({ party_id: r.party_id ?? null, name: r.name ?? null, amount: roundOre(r.amount) })),
+        warnings: [],
+      },
+    }
+  }
+
+  const partyIds: string[] = []
+  for (const r of input.recipients) partyIds.push(await ensureRegisterParty(ctx, r))
+  if (new Set(partyIds).size !== partyIds.length) return { ok: false, code: 'VALIDATION_ERROR', messageSv: 'Samma mottagare finns med två gånger.' }
+
+  const { data, error } = await ctx.supabase
+    .from('dividends')
+    .insert({
+      company_id: ctx.companyId,
+      decided_on: input.decided_on,
+      decided_by: input.decided_by,
+      origin: 'ledger',
+      total_amount: total,
+      record_date: input.decided_on,
+      record_date_basis: 'decision_date',
+      payment_date: input.paid_on,
+      status: 'decided',
+      decision_entry_id: input.decision_entry_id ?? null,
+      // Named on insert, so the unique index refuses a payout another record took meanwhile before anything is written.
+      payout_entry_id: input.payout_entry_id,
+      note: input.note?.trim() || null,
+      created_by: ctx.userId,
+    })
+    .select('id')
+    .single()
+  if (isEntryTakenError(error)) return { ok: false, code: 'DIVIDEND_ENTRY_TAKEN' }
+  if (error) throw new Error(`dividends insert failed: ${error.message}`)
+  const dividendId = (data as { id: string }).id
+  const rows = input.recipients.map((r, i) => ({ party_id: partyIds[i]!, share_count: r.share_count ?? 0, amount: roundOre(r.amount), by_class: [] }))
+  await replaceDistributions(ctx, dividendId, rows)
+  const { error: paidError } = await ctx.supabase
+    .from('dividends')
+    .update({ status: 'paid', paid_on: input.paid_on })
+    .eq('company_id', ctx.companyId)
+    .eq('id', dividendId)
+  if (paidError) throw new Error(`dividends update failed: ${paidError.message}`)
+  await syncKu31Deadline(ctx, Number(input.paid_on.slice(0, 4)))
+  return {
+    ok: true,
+    data: {
+      dividend_id: dividendId,
+      status: 'paid',
+      total_amount: total,
+      record_date: input.decided_on,
+      payment_date: input.paid_on,
+      distributions: rows.map((r) => ({ party_id: r.party_id, share_count: r.share_count, amount: r.amount })),
+    },
+    created: true,
+  }
+}
+
+export interface LedgerPayoutRecordInput {
+  /** The payout verifikat in the ledger (D 2898), one the "who received" step offers. */
+  payout_entry_id: string
+  decided_by: DividendDecidedBy
+  /** The payout's day when omitted, as the app's step starts. */
+  decided_on?: string | null
+  /**
+   * The day the dividend could be disposed of, whose year is the KU31
+   * inkomstår: the stämma day unless the stämma decided a later
+   * betalningsdag. Never in a year after the payout verifikat; the payout's
+   * day when omitted.
+   */
+  paid_on?: string | null
+  /** The aktiebok's split on the payout's day when omitted (listPayoutsAwaitingRecipients). */
+  recipients?: LedgerDividendInput['recipients'] | null
+  note?: string | null
+}
+
+/**
+ * The "who received" step for one payout, as a machine door stages it: the
+ * payout named by its verifikat, the days and the recipients starting where
+ * the app's step starts them (the payout's day, the aktiebok's split), then
+ * recordLedgerDividend. Only a payout the step offers is taken: not one
+ * already linked to a dividend, one that undoes a decision, or one an unpaid
+ * dividend in the register pays with its own pay step (recording recipients
+ * for it would report the same money twice). KU31 reports a dividend in the
+ * year of its payment_date (ku31.ts), the year it could be disposed of: the
+ * stämma day unless the stämma decided a later betalningsdag (Skatteverket,
+ * KU31; IL 42 kap. 12 §), and at the latest the day the money left. So the
+ * payment day may lie before the payout verifikat, back to the decision (a
+ * dividend decided in December and paid out in January is reported for
+ * December's year), but never in a year after it. The dry run checks every
+ * recipient the commit would register, once each, and previews each with its
+ * name, the payout's voucher and the stämma that decided.
+ */
+export async function recordLedgerPayout(
+  ctx: OperationContext,
+  input: LedgerPayoutRecordInput,
+  { dryRun }: { dryRun: boolean },
+): Promise<OperationOutcome<DividendCreated>> {
+  const entry = await payoutEntry(ctx.supabase, ctx.companyId, input.payout_entry_id)
+  if (entry === null || entry.debit <= 0) return { ok: false, code: 'DIVIDEND_PAYOUT_ENTRY_INVALID' }
+  const year = Number(entry.entry_date.slice(0, 4))
+  const payout = (await listPayoutsAwaitingRecipients(ctx, year)).find((p) => p.journal_entry_id === input.payout_entry_id)
+  if (!payout) {
+    if (await entryTaken(ctx.supabase, ctx.companyId, input.payout_entry_id, null)) return { ok: false, code: 'DIVIDEND_ENTRY_TAKEN' }
+    const unclaimed = await payoutsAwaitingRecipients(ctx.supabase, ctx.companyId, year, [])
+    if (!unclaimed.some((p) => p.journal_entry_id === input.payout_entry_id)) return { ok: false, code: 'DIVIDEND_PAYOUT_ENTRY_INVALID' }
+    return {
+      ok: false,
+      code: 'DIVIDEND_ENTRY_TAKEN',
+      details: { register_dividend_unpaid: true },
+      messageSv: 'Utbetalningen betalar en utdelning i registret, ensam eller tillsammans med andra utbetalningar efter beslutet, och redovisas därifrån. Är utdelningen inte markerad som utbetald, markera den och koppla verifikatet där.',
+      messageEn: 'The payout pays a dividend in the register, alone or together with other payouts after the decision, and is reported from there. If that dividend is not marked paid, mark it paid and link this voucher there.',
+    }
+  }
+
+  const recipients: LedgerDividendInput['recipients'] =
+    input.recipients && input.recipients.length > 0
+      ? input.recipients
+      : payout.suggestion.rows.map((r) => ({ party_id: r.party_id, name: r.name, share_count: r.share_count, amount: r.amount }))
+  // Who each one is, before anything is staged: a party of this company, or
+  // a name the commit registers (never a personnummer, checkPartyRef).
+  const known = await loadRegisterParties(ctx.companyId, recipients.flatMap((r) => (r.party_id ? [r.party_id] : [])))
+  try {
+    for (const r of recipients) {
+      if (r.party_id && !known.has(r.party_id)) return { ok: false, code: 'BOLAGET_PARTY_NOT_FOUND' }
+      if (!r.party_id) checkPartyRef(r, 'mottagaren')
+    }
+  } catch (error) {
+    if (error instanceof PartyRefError) return { ok: false, code: error.code, messageSv: error.message }
+    throw error
+  }
+  const repeated = await repeatedRecipient(ctx, recipients, known)
+  if (repeated !== null) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      details: { recipient: repeated },
+      messageSv: `Samma mottagare finns med två gånger (${repeated}).`,
+      messageEn: `The same recipient is listed twice (${repeated}).`,
+    }
+  }
+  const named = recipients.map((r) => ({ ...r, name: (r.party_id ? known.get(r.party_id)?.name : null) ?? r.name ?? null }))
+
+  // A day before the decision is refused by recordLedgerDividend.
+  const paidOn = input.paid_on ?? payout.entry_date
+  if (paidOn.slice(0, 4) > payout.entry_date.slice(0, 4)) {
+    return {
+      ok: false,
+      code: 'BOLAGET_DATES_INVALID',
+      details: { paid_on: paidOn, payout_entry_date: payout.entry_date },
+      messageSv: `Utbetalningsdagen kan inte ligga ett senare år än utbetalningens verifikat (${payout.entry_date}): utdelningen kunde disponeras senast när den betalades ut, och det året avgör vilken KU31 den redovisas i.`,
+      messageEn: `The payment day cannot be in a later year than the payout's verifikat (${payout.entry_date}): the dividend could be disposed of when it was paid out at the latest, and that year decides which KU31 reports it.`,
+    }
+  }
+
+  const ledgerInput: LedgerDividendInput = {
+    decided_on: input.decided_on ?? payout.entry_date,
+    decided_by: input.decided_by,
+    paid_on: paidOn,
+    payout_entry_id: input.payout_entry_id,
+    recipients: named,
+    note: input.note ?? null,
+  }
+  let outcome: OperationOutcome<DividendCreated>
+  try {
+    outcome = await recordLedgerDividend(ctx, ledgerInput, { dryRun })
+  } catch (error) {
+    // A party removed or renamed between the preview and the approval.
+    if (error instanceof PartyRefError) return { ok: false, code: error.code, messageSv: error.message }
+    throw error
+  }
+  if (!outcome.ok || !outcome.dryRun) return outcome
+  return {
+    ok: true,
+    dryRun: true,
+    preview: {
+      ...outcome.preview,
+      voucher: payout.voucher,
+      decided_by: input.decided_by,
+      recipients: named.map((r) => ({
+        party_id: r.party_id ?? null,
+        name: r.name,
+        kind: r.kind ?? null,
+        org_number: r.org_number ?? null,
+        share_count: r.share_count ?? null,
+        amount: roundOre(r.amount),
+      })),
+    },
+  }
+}
+
+/**
+ * The first recipient the commit would register as somebody already in the
+ * list, by its name, or null when each is somebody else. Mirrors
+ * ensureRegisterParty in the commit's order, without writing: a party_id; a
+ * person's name matched against the register people and the names before it
+ * (matchRegisterPerson); a company's organisationsnummer, which ensure_party
+ * finds. A company without one is always new.
+ */
+async function repeatedRecipient(
+  ctx: OperationContext,
+  recipients: LedgerDividendInput['recipients'],
+  known: Map<string, RegisterParty>,
+): Promise<string | null> {
+  const isPerson = (r: PartyRef) => !r.party_id && r.kind !== 'company' && !r.org_number
+  const people = recipients.some(isPerson) ? await loadRegisterPeople(ctx.supabase, ctx.companyId) : []
+  const byOrg = new Map<string, string>()
+  for (const p of known.values()) {
+    const org = normalizeOrgNumber(p.org_number)
+    if (org) byOrg.set(org, p.party_id)
+  }
+  const seen = new Set<string>()
+  for (const [i, r] of recipients.entries()) {
+    let id: string
+    if (r.party_id) id = r.party_id
+    else if (isPerson(r)) {
+      const match = matchRegisterPerson(people, r.name ?? '')
+      id = match?.id ?? `new-person:${i}`
+      if (!match) people.push({ id, display_name: (r.name ?? '').trim() })
+    } else {
+      // ensure_party finds a company by a valid organisationsnummer only (createRegisterParty).
+      const org = normalizeOrgNumber(r.org_number)
+      id = org ? (byOrg.get(org) ?? `org:${org}`) : `new-company:${i}`
+    }
+    if (seen.has(id)) return (r.party_id ? known.get(r.party_id)?.name : null) ?? r.name ?? id
+    seen.add(id)
+  }
+  return null
+}

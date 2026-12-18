@@ -1,0 +1,385 @@
+'use client'
+
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useLocale, useTranslations } from 'next-intl'
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Button } from '@/components/ui/button'
+import { Badge } from '@/components/ui/badge'
+import { Input } from '@/components/ui/input'
+import { Checkbox } from '@/components/ui/checkbox'
+import { LateReveal, Skeleton } from '@/components/ui/skeleton'
+import { LoadError } from '@/components/ui/empty-state'
+import { AttnLine } from '@/components/ui/attn-line'
+import { HelpPopover } from '@/components/ui/help-popover'
+import { ArrowDownTrayIcon } from '@/components/icons'
+import { useToast } from '@/components/ui/use-toast'
+import { downloadFile } from '@/lib/browser/download-file'
+import { failureDescription } from '@/lib/browser/action-failure'
+import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
+import { formatCurrency } from '@/lib/utils'
+import { parseAmountInput } from '@/lib/money'
+import type { PayingAccountSummary } from '@/lib/payments/paying-account'
+import { payingAccountName } from '@/lib/payments/paying-account-label'
+
+interface PreviewLine {
+  id: string
+  supplier_name: string
+  /** NULL when the invoice has no supplier number; the line then pays by OCR. */
+  invoice_number: string | null
+  amount: number
+  payment_date: string
+  payee: { type: string; label: string }
+  reference: { type: 'ocr' | 'invoice_number'; value: string }
+  warnings: Array<'unattested' | 'already_batched' | 'ocr_invalid' | 'payee_city_missing'>
+  active_batch_id: string | null
+}
+
+interface Preview {
+  /** The file form the company's bank takes: pain.001, or the LB file (Svea Bank). */
+  format: 'pain001' | 'bg_lb'
+  eligible: PreviewLine[]
+  excluded: Array<{ id: string; reason: string }>
+  total: number
+  debtor_ok: boolean
+  debtor_missing?: 'iban' | 'bic' | 'org_number' | 'swedbank_ids' | 'nordea_signer_id' | 'nordea_agreement_id' | 'bankgiro'
+  /** With debtor_missing iban or bic: the paying account (the primary bank account) that lacks it. */
+  debtor_account?: PayingAccountSummary
+}
+
+/** The sentence for each company setting the file cannot be made without. */
+const DEBTOR_MISSING_MESSAGE = {
+  iban: 'debtor_missing_iban',
+  bic: 'debtor_missing_bic',
+  org_number: 'debtor_missing_org',
+  swedbank_ids: 'debtor_missing_swedbank',
+  nordea_signer_id: 'debtor_missing_nordea',
+  nordea_agreement_id: 'debtor_missing_nordea_agreement',
+  bankgiro: 'debtor_missing_bankgiro',
+} as const
+
+interface PaymentFileDialogProps {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  /** Selected supplier-invoice ids from the list page. */
+  invoiceIds: string[]
+  /** Called after a batch was created and its file downloaded. */
+  onCreated: () => void
+  /** Lets the dialog name the excluded invoices, not just their ids. */
+  invoiceLabelById?: ReadonlyMap<string, string>
+}
+
+export default function PaymentFileDialog({
+  open,
+  onOpenChange,
+  invoiceIds,
+  onCreated,
+  invoiceLabelById,
+}: PaymentFileDialogProps) {
+  const t = useTranslations('supplier_payment_files')
+  const tInvoices = useTranslations('supplier_invoices')
+  const locale = useLocale() as ErrorLocale
+  const { toast } = useToast()
+
+  const [preview, setPreview] = useState<Preview | null>(null)
+  const [loading, setLoading] = useState(false)
+  // Why the preview could not be read: said in the dialog, with "Försök igen".
+  const [previewError, setPreviewError] = useState<string | null>(null)
+  const [creating, setCreating] = useState(false)
+  const [confirmAlreadyBatched, setConfirmAlreadyBatched] = useState(false)
+  // Per-line editable overrides, keyed by invoice id. Values stay as input
+  // strings so partially-typed numbers do not fight the user.
+  const [amounts, setAmounts] = useState<Record<string, string>>({})
+  const [dates, setDates] = useState<Record<string, string>>({})
+
+  const loadPreview = useCallback(async () => {
+    setLoading(true)
+    setPreview(null)
+    setPreviewError(null)
+    setAmounts({})
+    setDates({})
+    setConfirmAlreadyBatched(false)
+    try {
+      const res = await fetch('/api/supplier-invoices/payment-batches/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: invoiceIds }),
+      })
+      const body = await res.json()
+      if (!res.ok) {
+        setPreviewError(getErrorMessage(body, { locale }))
+        return
+      }
+      setPreview(body.data as Preview)
+    } catch {
+      setPreviewError(getErrorMessage(null, { locale }))
+    } finally {
+      setLoading(false)
+    }
+  }, [invoiceIds, locale])
+
+  useEffect(() => {
+    if (open) loadPreview()
+  }, [open, loadPreview])
+
+  const lineAmount = useCallback(
+    (line: PreviewLine): number => {
+      const raw = amounts[line.id]
+      if (raw === undefined) return line.amount
+      return parseAmountInput(raw) ?? 0
+    },
+    [amounts],
+  )
+
+  const total = useMemo(
+    () => (preview ? preview.eligible.reduce((sum, line) => sum + lineAmount(line), 0) : 0),
+    [preview, lineAmount],
+  )
+
+  const hasAlreadyBatched =
+    preview?.eligible.some((line) => line.warnings.includes('already_batched')) ?? false
+  const hasInvalidAmount =
+    preview?.eligible.some((line) => lineAmount(line) <= 0 || lineAmount(line) > line.amount) ??
+    false
+
+  const canCreate =
+    !!preview &&
+    preview.eligible.length > 0 &&
+    preview.debtor_ok &&
+    !hasInvalidAmount &&
+    (!hasAlreadyBatched || confirmAlreadyBatched) &&
+    !creating
+
+  async function handleCreate() {
+    if (!preview || creating) return
+    setCreating(true)
+    try {
+      const res = await fetch('/api/supplier-invoices/payment-batches', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: preview.eligible.map((line) => ({
+            supplier_invoice_id: line.id,
+            amount: lineAmount(line),
+            payment_date: dates[line.id] ?? line.payment_date,
+          })),
+          ...(confirmAlreadyBatched ? { confirm_already_batched: true } : {}),
+        }),
+      })
+      const body = await res.json()
+      if (!res.ok) {
+        toast({
+          title: t('create_failed_title'),
+          description: getErrorMessage(body, { locale }),
+          variant: 'destructive',
+        })
+        // The server re-evaluated and something changed since the preview:
+        // reload so the dialog shows the state the refusal was based on.
+        loadPreview()
+        return
+      }
+
+      const batch = body.data as { id: string; created_at: string; format: 'pain001' | 'bg_lb' }
+      const datePart = batch.created_at.slice(0, 10).replace(/-/g, '')
+      const shortId = batch.id.replace(/-/g, '').slice(0, 8)
+      const result = await downloadFile({
+        url: `/api/supplier-invoices/payment-batches/${batch.id}/file`,
+        filename: `betalfil_${datePart}_${shortId}.${batch.format === 'bg_lb' ? 'txt' : 'xml'}`,
+        preferServerFilename: true,
+        locale,
+      })
+      if (!result.ok) {
+        // The batch exists even though the download failed; the history page
+        // can re-serve the identical file, so point there instead of implying
+        // the whole operation failed.
+        toast({
+          title: t('download_failed_title'),
+          description: failureDescription(result, {
+            timeout: t('download_timeout'),
+            network: t('download_network'),
+          }),
+          variant: 'destructive',
+        })
+      } else {
+        toast({ title: t('created_toast') })
+      }
+      onCreated()
+      onOpenChange(false)
+    } finally {
+      setCreating(false)
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => !creating && onOpenChange(next)}>
+      <DialogContent size="wide">
+        <DialogHeader>
+          <DialogTitle>{t('dialog_title')}</DialogTitle>
+        </DialogHeader>
+
+        {previewError !== null && !loading ? (
+          <LoadError title={t('preview_failed_title')} description={previewError} onRetry={() => void loadPreview()} />
+        ) : loading || !preview ? (
+          <LateReveal>
+            {[1, 2, 3].map((i) => (
+              <div key={i} className="flex h-9 items-center gap-4 border-b-hairline">
+                <Skeleton className="h-3.5 w-40" />
+                <Skeleton className="h-3.5 w-24 flex-1" />
+                <Skeleton className="h-3.5 w-20" />
+              </div>
+            ))}
+          </LateReveal>
+        ) : (
+          <div className="space-y-4">
+            {!preview.debtor_ok && (
+              <AttnLine
+                action={
+                  preview.debtor_missing === 'org_number'
+                    ? { label: t('debtor_missing_org_link'), href: '/settings/company' }
+                    : { label: t('debtor_missing_link'), href: '/settings/invoicing' }
+                }
+              >
+                {preview.debtor_account && (preview.debtor_missing === 'iban' || preview.debtor_missing === 'bic')
+                  ? t(preview.debtor_missing === 'iban' ? 'debtor_account_missing_iban' : 'debtor_account_missing_bic', {
+                      account: payingAccountName(preview.debtor_account),
+                    })
+                  : t(DEBTOR_MISSING_MESSAGE[preview.debtor_missing ?? 'iban'])}
+              </AttnLine>
+            )}
+
+            {preview.eligible.length > 0 && (
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-[13px]">
+                  <thead>
+                    <tr className="border-b-hairline text-left text-xs text-muted-foreground">
+                      <th className="py-2 pr-3 font-medium">{t('th_supplier')}</th>
+                      <th className="py-2 pr-3 font-medium">{t('th_payee')}</th>
+                      <th className="py-2 pr-3 font-medium">{t('th_reference')}</th>
+                      <th className="py-2 pr-3 font-medium">{t('th_payment_date')}</th>
+                      <th className="py-2 text-right font-medium">{t('th_amount')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {preview.eligible.map((line) => (
+                      <tr key={line.id} className="border-b-hairline align-middle">
+                        <td className="max-w-0 w-1/3 py-2 pr-3">
+                          <span className="block truncate">{line.supplier_name}</span>
+                          <span className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
+                            <span className="tabular-nums">{line.invoice_number ?? tInvoices('number_missing')}</span>
+                            {line.warnings.map((warning) => (
+                              <Badge
+                                key={warning}
+                                variant={warning === 'already_batched' ? 'warning' : 'outline'}
+                                className="px-1.5 py-0 text-xs font-normal"
+                              >
+                                {t(`warning_${warning}`)}
+                              </Badge>
+                            ))}
+                          </span>
+                        </td>
+                        <td className="whitespace-nowrap py-2 pr-3 tabular-nums">
+                          {line.payee.label}
+                        </td>
+                        <td className="max-w-[120px] truncate whitespace-nowrap py-2 pr-3 tabular-nums text-muted-foreground">
+                          {line.reference.value}
+                        </td>
+                        <td className="whitespace-nowrap py-2 pr-3">
+                          <Input
+                            type="date"
+                            value={dates[line.id] ?? line.payment_date}
+                            onChange={(e) =>
+                              setDates((prev) => ({ ...prev, [line.id]: e.target.value }))
+                            }
+                            className="h-8 w-[140px] text-xs tabular-nums"
+                          />
+                        </td>
+                        <td className="whitespace-nowrap py-2 text-right">
+                          <Input
+                            inputMode="decimal"
+                            value={amounts[line.id] ?? String(line.amount)}
+                            onChange={(e) =>
+                              setAmounts((prev) => ({ ...prev, [line.id]: e.target.value }))
+                            }
+                            aria-invalid={lineAmount(line) <= 0 || lineAmount(line) > line.amount}
+                            className="h-8 w-[110px] text-right text-xs tabular-nums"
+                          />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr>
+                      <td colSpan={4} className="py-2 pr-3 text-right text-muted-foreground">
+                        {t('total_label')}
+                      </td>
+                      <td className="whitespace-nowrap py-2 text-right font-medium tabular-nums">
+                        {formatCurrency(total)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            )}
+
+            {preview.eligible.length === 0 && (
+              <p className="py-2 text-sm text-muted-foreground">{t('none_eligible')}</p>
+            )}
+
+            {preview.excluded.length > 0 && (
+              <div className="space-y-1 text-xs text-muted-foreground">
+                <p className="font-medium text-foreground">{t('excluded_title')}</p>
+                {preview.excluded.map((row) => (
+                  <p key={row.id}>
+                    {invoiceLabelById?.get(row.id) ?? row.id}:{' '}
+                    {t(`excluded_reason_${row.reason}`)}
+                  </p>
+                ))}
+                {/* What to do instead, said once for every giro payee a
+                    Swedbank ISO 2.0 file cannot carry (crm#1156). */}
+                {preview.excluded.some((row) => row.reason === 'swedbank_iso2_giro_payee') && (
+                  <p className="pt-1">{t('swedbank_iso2_giro_note')}</p>
+                )}
+                {preview.excluded.some((row) => row.reason === 'lb_bank_account_payee') && (
+                  <p className="pt-1">{t('lb_bank_account_note')}</p>
+                )}
+              </div>
+            )}
+
+            {hasAlreadyBatched && (
+              <label className="flex items-start gap-2 text-xs">
+                <Checkbox
+                  checked={confirmAlreadyBatched}
+                  onCheckedChange={(checked) => setConfirmAlreadyBatched(checked === true)}
+                  className="mt-0.5"
+                />
+                <span className="text-muted-foreground">{t('confirm_already_batched')}</span>
+              </label>
+            )}
+
+            <div className="flex items-center justify-end gap-3">
+              <Button
+                variant="ghost"
+                onClick={() => onOpenChange(false)}
+                disabled={creating}
+              >
+                {t('cancel')}
+              </Button>
+              <Button onClick={handleCreate} disabled={!canCreate} loading={creating}>
+                {!creating && <ArrowDownTrayIcon className="h-4 w-4" />}
+                {t('create_and_download')}
+              </Button>
+              {/* The file downloads fine and only fails at the bank if the
+                  upload agreement is missing: the precondition, one click
+                  away, the same on every file. */}
+              <HelpPopover>{t(preview.format === 'bg_lb' ? 'lb_file_note' : 'pain001_agreement_warning')}</HelpPopover>
+            </div>
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  )
+}

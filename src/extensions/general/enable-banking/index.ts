@@ -1,0 +1,1864 @@
+import type { Extension, ExtensionContext } from '@/lib/extensions/types'
+import { NextResponse } from 'next/server'
+import { z } from 'zod'
+import {
+  startAuthorization,
+  getASPSPs,
+  getPreferredAuthMethodDetails,
+  isSandboxMode,
+  SessionExpiredError,
+  AspspUnavailableError,
+  ConnectorSyncError,
+  CONNECTOR_UNAVAILABLE_MESSAGE,
+  REAUTH_REQUIRED_MESSAGE,
+  SYNC_FAILED_MESSAGE,
+  BANK_UNAVAILABLE_MESSAGE,
+  type ASPSP,
+} from './lib/api-client'
+import { buildPrefilledCredentials, wantsCompanyId } from './lib/prefill-credentials'
+import { psuHeadersOf } from './lib/psu-headers'
+import { runConnectionSync } from './lib/run-connection-sync'
+import { emitBankSyncFailed } from './lib/sync-failure-event'
+import {
+  applyRateLimitCooldown,
+  claimSyncLease,
+  holdSyncLease,
+  rateLimitCooldownMs,
+  rateLimitHoldUntil,
+} from './lib/sync-lease'
+import { rateLimitMessages, retryAfterSeconds } from './lib/rate-limit-message'
+import {
+  persistBankSyncFailure,
+  persistBankRouteNeedsConfiguration,
+  BankSyncResultObsoleteError,
+} from '@/lib/bank-sync/persist-sync-result'
+import { isBankRoutingConflict, isBankRouteUnresolved } from '@/lib/bank-sync/ingest-route'
+import { SYNC_COOLDOWN_MS } from '@/lib/bank-sync/trigger-sync-contract'
+import { INITIAL_SYNC_DEFERRED, INITIAL_SYNC_INCOMPLETE } from '@/lib/bank-sync/initial-sync-error'
+import { triggerConnectionSync } from './lib/trigger-sync'
+import { findReusableSessions } from './lib/session-sharing'
+import { retireBankConnection } from './lib/retire-connection'
+import { findOpenPaymentsSibling, openPaymentsSiblingMessage } from './lib/open-payments-sibling'
+import { hasSelectableAccounts } from './lib/claimed-accounts'
+import { isMirrorCardAccount, isSyncedAccount } from '@/lib/bank-sync/mirror-card-account'
+import { checkRateLimit } from '@/lib/auth/rate-limit-http'
+import { requireCapability } from '@/lib/entitlements/has-capability'
+import { CAPABILITY } from '@/lib/entitlements/keys'
+import { resolveRequestAppOrigin } from '@/lib/domains/trusted-app-origin'
+import type { StoredAccount } from './types'
+import { createServiceClient } from '@/lib/supabase/server'
+import { attachSharedBankSession, readBankConfiguration, saveBankAccountSelection } from '@/lib/cash-accounts/configuration'
+import { physicalAccountKey } from '@/lib/cash-accounts/ledger-slots'
+import { bankAccountLabel, ibanLast4, ledgerSyncedElsewhereMessage } from '@/lib/cash-accounts/selection-refusal'
+import { errorResponse } from '@/lib/errors/get-structured-error'
+import { aggregatorOf, ENABLE_BANKING_AGGREGATOR } from '@/lib/bank-sync/aggregator'
+import {
+  enableBankingClosedMessage,
+  enableBankingClosedToNew,
+  enableBankingSunset,
+  ENABLE_BANKING_SUNSET_MESSAGE,
+} from '@/lib/bank-feed/switch-campaign'
+import { switchDeepLink } from '@/lib/bank-feed/switch-link'
+import { bankConnectorMode } from '@/lib/connect/instance/upstreams'
+import { signerFromRequest } from '@/lib/payments/orders/request-signer'
+import { ProviderCredentialError, PROVIDER_CREDENTIALS_REFUSED_MESSAGE } from './lib/api-client'
+
+// Per-user limits keep one tenant from spamming any single bank handler.
+// Sliding 60s windows: generous enough for legitimate retry, tight enough
+// to prevent UUID probing or status-machine abuse.
+const RATE_LIMIT_ACCOUNTS = { maxRequests: 20, windowMs: 60_000 }
+const RATE_LIMIT_SYNC = { maxRequests: 10, windowMs: 60_000 }
+const RATE_LIMIT_DISCONNECT = { maxRequests: 10, windowMs: 60_000 }
+const RATE_LIMIT_ATTACH = { maxRequests: 10, windowMs: 60_000 }
+
+const MAX_ENABLED_UIDS = 50
+
+/**
+ * 429 BANK_RATE_LIMITED for the manual sync: the same answer whether the bank
+ * just refused or a held cooldown stopped the call before it was made.
+ * `error` is Swedish because both sync buttons toast it verbatim.
+ */
+function bankRateLimitedResponse(connectionId: string, until: number, now: number): NextResponse {
+  const messages = rateLimitMessages(until, now)
+  const seconds = retryAfterSeconds(until, now)
+  return NextResponse.json(
+    {
+      error: messages.sv,
+      error_en: messages.en,
+      code: 'BANK_RATE_LIMITED',
+      retryable: true,
+      connection_id: connectionId,
+      next_allowed_at: new Date(until).toISOString(),
+      retry_after_seconds: seconds,
+    },
+    { status: 429, headers: { 'Retry-After': String(seconds) } }
+  )
+}
+
+/**
+ * The person behind a sync they asked for, when the bank can be told of them
+ * as PSU headers (lib/psu-headers.ts): their reads are then not counted
+ * against the consent's background budget. Undefined when the request names
+ * no IP address and user agent, or the company's bank calls go through the
+ * hosted service, whose sync contract has no field for them.
+ */
+function presentPerson(request: Request, companyId: string): ReturnType<typeof signerFromRequest> | undefined {
+  if (bankConnectorMode(companyId)) return undefined
+  const signer = signerFromRequest(request, null)
+  return psuHeadersOf(signer) ? signer : undefined
+}
+
+/**
+ * Enable Banking (PSD2) extension
+ *
+ * Provides automatic bank transaction sync via PSD2 open banking.
+ * This is an opt-in extension: uncomment the import in loader.ts to activate.
+ *
+ * Required environment variables:
+ * - ENABLE_BANKING_APP_ID
+ * - ENABLE_BANKING_PRIVATE_KEY (base64-encoded PEM)
+ *
+ * Optional:
+ * - ENABLE_BANKING_API_URL (default https://api.enablebanking.com; api.tilisy.com = sandbox)
+ * - ENABLE_BANKING_PSU_TYPE (default business)
+ */
+export const enableBankingExtension: Extension = {
+  id: 'enable-banking',
+  name: 'Enable Banking (PSD2)',
+  version: '1.0.0',
+
+  // Registry-resolved services for core callers (core cannot import
+  // @/extensions). Contract: lib/bank-sync/trigger-sync-contract.ts.
+  services: {
+    // Agent-triggered sync behind POST /api/v1/.../bank-connections/{id}/sync.
+    triggerConnectionSync,
+  },
+
+  apiRoutes: [
+    {
+      method: 'GET',
+      path: '/banks',
+      handler: async (_request: Request, ctx: ExtensionContext) => {
+        const log = ctx.log
+        // The list is where a new Enable Banking connection starts. Once the
+        // switch campaign is on Enable Banking takes none (the refusals of
+        // /connect and /attach), and after the sunset the provider refuses
+        // every call: there is no bank to offer, so it is not asked. The
+        // empty list leaves the bank-name suggestions (BankNameCombobox) on
+        // their own full list.
+        if (enableBankingClosedToNew()) {
+          return NextResponse.json({ banks: [] })
+        }
+        try {
+          // Detect PSU type from company entity_type
+          let psuType: 'personal' | 'business' = 'business'
+          if (ctx.companyId && ctx.supabase) {
+            const { data: company } = await ctx.supabase
+              .from('companies')
+              .select('entity_type')
+              .eq('id', ctx.companyId)
+              .single()
+            if (company?.entity_type === 'enskild_firma') {
+              psuType = 'personal'
+            }
+          }
+
+          const aspsps = await getASPSPs('SE', psuType)
+          const banks = aspsps.map((aspsp: ASPSP) => ({
+            name: aspsp.name,
+            country: aspsp.country,
+            logo: aspsp.logo,
+            bic: aspsp.bic,
+          }))
+          return NextResponse.json({ banks, psu_type: psuType, sandbox: isSandboxMode() })
+        } catch (error) {
+          log.error('Error fetching banks:', error)
+          return NextResponse.json({
+            banks: [
+              { name: 'Nordea', country: 'SE', bic: 'NDEASESS' },
+              { name: 'SEB', country: 'SE', bic: 'ESSESESS' },
+              { name: 'Swedbank', country: 'SE', bic: 'SWEDSESS' },
+              { name: 'Handelsbanken', country: 'SE', bic: 'HANDSESS' },
+            ],
+            sandbox: isSandboxMode(),
+          })
+        }
+      },
+    },
+    {
+      // Live PSD2 sessions the user already holds in their OTHER companies that
+      // still have unclaimed accounts. Drives the "reuse this connection" offer:
+      // several ASPSPs allow one active AIS session per PSU, so authorizing the
+      // same bank again for a second company kills the first company's feed.
+      // An empty list is the normal case and renders no offer at all.
+      method: 'GET',
+      path: '/reusable-sessions',
+      handler: async (_request: Request, ctx: ExtensionContext) => {
+        const log = ctx.log
+        const supabase = ctx.supabase
+
+        try {
+          const sessions = await findReusableSessions(supabase, ctx.userId, ctx.companyId)
+          // Never ship session_id to the browser: it is the bearer of the PSD2
+          // consent. The client only needs to name the offer and post back the
+          // source connection id, which is re-validated server-side on attach.
+          return NextResponse.json({
+            sessions: sessions.map(s => ({
+              connection_id: s.connectionId,
+              company_id: s.companyId,
+              company_name: s.companyName,
+              bank_name: s.bankName,
+              consent_expires: s.consentExpires,
+              available_account_count: s.availableAccounts.length,
+            })),
+          })
+        } catch (error) {
+          log.error('[enable-banking] Failed to list reusable sessions', error)
+          return NextResponse.json({ sessions: [] })
+        }
+      },
+    },
+    {
+      // Attach the ACTIVE company to a session authorized for another of the
+      // user's companies. No BankID, no new /auth call, nothing revoked: the
+      // new row shares session_id + consent_expires and carries only the
+      // accounts no company has claimed. Lands in 'pending_selection' so the
+      // existing AccountPickerDialog does the ledger mapping, IBAN-aware.
+      method: 'POST',
+      path: '/attach',
+      handler: async (request: Request, ctx: ExtensionContext) => {
+        const log = ctx.log
+        const supabase = ctx.supabase
+        const companyId = ctx.companyId
+
+        const blocked = await requireCapability(supabase, companyId, CAPABILITY.bank_sync)
+        if (blocked) return blocked
+
+        // A reused session is a new Enable Banking connection for this
+        // company: refused like a connect once the switch campaign is on.
+        if (enableBankingClosedToNew()) {
+          return NextResponse.json(
+            { error: enableBankingClosedMessage(null), code: 'ENABLE_BANKING_CLOSED' },
+            { status: 409 }
+          )
+        }
+
+        const rl = await checkRateLimit({
+          prefix: 'enable-banking:attach',
+          identifier: ctx.userId,
+          ...RATE_LIMIT_ATTACH,
+        })
+        if (!rl.ok) return rl.response!
+
+        const parsed = z.object({ connection_id: z.uuid() }).safeParse(await request.json().catch(() => null))
+        if (!parsed.success) return errorResponse(parsed.error, log)
+        const { connection_id } = parsed.data
+
+        try {
+          // The service-only RPC validates both memberships, source ownership,
+          // live consent and every visible company claim under ordered locks.
+          // Its receipt contains no upstream session identifier.
+          const created = await attachSharedBankSession(await createServiceClient(), companyId, ctx.userId, connection_id)
+
+          log.info('[enable-banking] Attached company to an existing PSD2 session', {
+            connectionId: created.connection_id,
+            sourceConnectionId: connection_id,
+            companyId,
+            bankName: created.bank_name,
+            accountCount: created.account_count,
+          })
+
+          // This company gains access to bank data, so it is a consent grant
+          // from an audit standpoint even though no new consent was signed
+          // (ASVS V16 / GDPR Art.30), same event the callback emits.
+          try {
+            const emit = ctx.emit ?? (await import('@/lib/events/bus')).eventBus.emit.bind((await import('@/lib/events/bus')).eventBus)
+            await emit({
+              type: 'bank_connection.consent_granted',
+              payload: {
+                connectionId: created.connection_id,
+                bankName: created.bank_name ?? null,
+                accountCount: created.account_count,
+                consentExpiresAt: created.consent_expires ?? null,
+                userId: ctx.userId,
+                companyId,
+              },
+            })
+          } catch (emitError) {
+            log.error('[enable-banking] Failed to emit consent_granted on attach', emitError)
+          }
+
+          return NextResponse.json({
+            connection_id: created.connection_id,
+            account_count: created.account_count,
+          })
+        } catch (error) {
+          return errorResponse(error, log)
+        }
+      },
+    },
+    {
+      method: 'POST',
+      path: '/connect',
+      handler: async (request: Request, ctx: ExtensionContext) => {
+        const log = ctx.log
+        const supabase = ctx.supabase
+
+        const companyId = ctx.companyId
+
+        const blocked = await requireCapability(supabase, companyId, CAPABILITY.bank_sync)
+        if (blocked) return blocked
+
+        const { aspsp_name, aspsp_country, psu_type: explicitPsuType, connection_id: reconnectId, force_new: forceNew } = await request.json()
+
+        // Reconnect mode: re-authorize an EXISTING connection in place (no
+        // disconnect required). The aspsp identity falls back to the stored row
+        // when the client omits it, so a closed/expired session can be renewed
+        // with one click. A fresh connect still needs the bank name + country.
+        const isReconnect = !!reconnectId
+        if (!isReconnect && (!aspsp_name || !aspsp_country)) {
+          return NextResponse.json(
+            { error: 'aspsp_name and aspsp_country are required' },
+            { status: 400 }
+          )
+        }
+
+        try {
+          // For reconnect, load the existing connection up front (company-scoped)
+          // so we can revoke its dead session and reuse its bank identity.
+          let existing:
+            | { id: string; bank_name: string; provider: string; session_id: string | null; psu_type: string | null }
+            | null = null
+          if (isReconnect) {
+            const { data, error: findErr } = await supabase
+              .from('bank_connections')
+              .select('id, bank_name, provider, session_id, psu_type')
+              .eq('id', reconnectId)
+              .eq('company_id', companyId)
+              // Only an Enable Banking connection is renewed here; an Open
+              // Payments one renews through its own BankID consent.
+              .eq('aggregator', ENABLE_BANKING_AGGREGATOR)
+              .single()
+            if (findErr || !data) {
+              return NextResponse.json({ error: 'Connection not found' }, { status: 404 })
+            }
+            existing = data
+          }
+
+          // Resolve the aspsp identity. For a reconnect the bank is already
+          // known, so derive it authoritatively from the stored row and IGNORE
+          // any client-supplied aspsp_name/aspsp_country: the client
+          // (BankSyncNowButton) derives the country by string-splitting the
+          // provider slug, and trusting that back is needless attack surface
+          // (compliance: ASVS V8.2.1/V4.5). A fresh connect has no stored row,
+          // so it uses the client values (already required+validated above).
+          // The provider slug ends with the country code, e.g. "nordea-se".
+          const resolvedAspspName = isReconnect ? existing?.bank_name : aspsp_name
+          const resolvedAspspCountry = isReconnect
+            ? existing?.provider?.split('-').pop()?.toUpperCase() || 'SE'
+            : aspsp_country
+          if (!resolvedAspspName) {
+            return NextResponse.json(
+              { error: 'aspsp_name and aspsp_country are required' },
+              { status: 400 }
+            )
+          }
+
+          // Enable Banking takes no new connection and no renewal once the
+          // switch campaign is on (lib/bank-feed/switch-campaign.ts): the
+          // sentence names where this bank goes instead. Nothing is revoked
+          // and nothing reaches the bank.
+          if (enableBankingClosedToNew()) {
+            log.info('[enable-banking] Connect refused: Enable Banking takes no new connections', {
+              bank: resolvedAspspName,
+              reconnect: isReconnect,
+            })
+            return NextResponse.json(
+              { error: enableBankingClosedMessage(resolvedAspspName), code: 'ENABLE_BANKING_CLOSED' },
+              { status: 409 }
+            )
+          }
+
+          // A bank the company already reads through Open Payments is not
+          // connected again here: that connection holds the accounts, so the
+          // callback would refuse them after the person signed at the bank.
+          // Asked before anything reaches the bank; force_new does not pass it.
+          if (!isReconnect) {
+            const sibling = await findOpenPaymentsSibling(supabase, companyId, resolvedAspspName)
+            if (sibling) {
+              log.info('[enable-banking] Fresh connect refused: Open Payments already reads this bank', {
+                existing_id: sibling.id,
+                bank: resolvedAspspName,
+              })
+              return NextResponse.json(
+                { error: openPaymentsSiblingMessage(sibling), code: 'OPEN_PAYMENTS_CONNECTION_EXISTS', existing_connection_id: sibling.id },
+                { status: 409 }
+              )
+            }
+          }
+
+          // Detect PSU type: explicit override > stored type (reconnect) >
+          // company entity_type > default 'business'. Reusing the stored type on
+          // reconnect is the key fix: re-deriving from entity_type would flip a
+          // working 'personal' connection (e.g. an AB owner who signs with a
+          // personal Mobile BankID) back to 'business' on every consent renewal,
+          // failing at the bank's signing step. The client can still pass an
+          // explicit psu_type to switch account type in place.
+          // entity_type decides the default PSU type; org_number is the
+          // företags-ID some banks ask for on Enable Banking's page. Read
+          // once, and only when one of them is needed.
+          type CompanyRow = { entity_type: string | null; org_number: string | null }
+          let companyRow: CompanyRow | null | undefined
+          const loadCompany = async (): Promise<CompanyRow | null> => {
+            if (companyRow === undefined) {
+              const { data } = await supabase
+                .from('companies')
+                .select('entity_type, org_number')
+                .eq('id', companyId)
+                .single()
+              companyRow = (data as CompanyRow | null) ?? null
+            }
+            return companyRow
+          }
+
+          let psuType: 'personal' | 'business' = 'business'
+          if (explicitPsuType === 'personal' || explicitPsuType === 'business') {
+            psuType = explicitPsuType
+          } else if (isReconnect && (existing?.psu_type === 'personal' || existing?.psu_type === 'business')) {
+            psuType = existing.psu_type
+          } else if ((await loadCompany())?.entity_type === 'enskild_firma') {
+            psuType = 'personal'
+          }
+
+          // Resolve the bank's preferred auth method. Handelsbanken (and some
+          // other Swedish banks) expose Mobile BankID only as a hidden DECOUPLED
+          // method; without pinning it, Enable Banking defaults to the REDIRECT
+          // method, which for Handelsbanken *corporate* PSUs cannot complete
+          // with Mobile BankID: the user approves in the app and then hits an
+          // error. Only hidden methods applicable to this psu_type are pinned;
+          // banks whose decoupled method is visible (e.g. Lunar) get undefined
+          // so their own working default flow runs untouched.
+          const preferredMethod = await getPreferredAuthMethodDetails(
+            resolvedAspspName,
+            resolvedAspspCountry,
+            psuType
+          )
+          const authMethod = preferredMethod?.name
+
+          // Prefill what the ledger already knows (the organisationsnummer
+          // as företags-ID) so the person is not asked to type it in a
+          // format Enable Banking's page never explains. Value stays out of
+          // the log; only whether one was sent.
+          const credentials = wantsCompanyId(preferredMethod)
+            ? buildPrefilledCredentials(preferredMethod, {
+                org_number: (await loadCompany())?.org_number ?? null,
+                entity_type: (await loadCompany())?.entity_type ?? null,
+              })
+            : undefined
+
+          log.info('[enable-banking] Starting bank connection', {
+            user_id: ctx.userId,
+            bank: resolvedAspspName,
+            country: resolvedAspspCountry,
+            psu_type: psuType,
+            auth_method: authMethod ?? '(aspsp default)',
+            credentials_prefilled: credentials ? Object.keys(credentials) : [],
+            // Chosen method's metadata, so prod logs can verify per-bank pinning
+            // behavior after deploy (hidden-only + psu_types selection). A
+            // pinned method with no psu_types (the documented Handelsbanken
+            // shape) applies to all PSU types and logs '(all)': the
+            // '(aspsp default)' sentinel is reserved for the unpinned case,
+            // where it would otherwise contradict auth_method on the same line.
+            auth_method_approach: preferredMethod?.approach ?? '(aspsp default)',
+            auth_method_hidden: preferredMethod?.hidden_method ?? '(aspsp default)',
+            auth_method_psu_types: preferredMethod
+              ? (preferredMethod.psu_types ?? '(all)')
+              : '(aspsp default)',
+            reconnect: isReconnect,
+          })
+
+          // Reject if there's already a recent pending connection for this user+bank
+          // to prevent double-click race conditions that confuse the bank's consent
+          // flow. Skipped for reconnect: that deliberately re-authorizes a known row.
+          if (!isReconnect) {
+            const { data: recentPending } = await supabase
+              .from('bank_connections')
+              .select('id, created_at')
+              .eq('company_id', companyId)
+              .eq('aggregator', ENABLE_BANKING_AGGREGATOR)
+              .eq('bank_name', resolvedAspspName)
+              .eq('status', 'pending')
+              .order('created_at', { ascending: false })
+              .limit(1)
+              .maybeSingle()
+
+            if (recentPending) {
+              const pendingAge = Date.now() - new Date(recentPending.created_at).getTime()
+              const STALE_THRESHOLD_MS = 30 * 1000 // 30 seconds: long enough to cover the redirect handoff, short enough that an abandoned attempt doesn't block the user
+
+              if (pendingAge < STALE_THRESHOLD_MS) {
+                log.info('[enable-banking] Rejecting duplicate connect: recent pending exists', {
+                  existing_id: recentPending.id,
+                  age_ms: pendingAge,
+                })
+                return NextResponse.json(
+                  { error: 'En anslutning pågår redan. Vänta och försök igen.' },
+                  { status: 409 }
+                )
+              }
+            }
+
+            // Sweep failed attempts that never became a live connection:
+            // stale 'pending' rows (abandoned redirects past the threshold)
+            // and 'error' rows left by earlier denied/failed connects.
+            // DELETE instead of marking 'error': a parked 'error' row renders
+            // forever as an "Åtgärd krävs" card, so a failed attempt followed
+            // by a successful retry showed up as two connections to the same
+            // bank. The session_id/accounts_data guards protect established
+            // connections (anything that ever completed the callback has
+            // accounts_data); never-activated rows have no dependents, and
+            // the transactions/cash_accounts FKs are ON DELETE SET NULL.
+            const { data: sweptRows } = await supabase
+              .from('bank_connections')
+              .delete()
+              .eq('company_id', companyId)
+              .eq('aggregator', ENABLE_BANKING_AGGREGATOR)
+              .eq('bank_name', resolvedAspspName)
+              .in('status', ['pending', 'error'])
+              .is('session_id', null)
+              .is('accounts_data', null)
+              .select('id')
+
+            if (sweptRows?.length) {
+              log.info('[enable-banking] Swept never-activated connection attempts', {
+                count: sweptRows.length,
+                bank: resolvedAspspName,
+              })
+            }
+
+            // A fresh connect while a DEAD-BUT-ESTABLISHED connection to the
+            // same bank exists (expired/error/pending_selection) is almost
+            // always a renewal that should go through the reconnect path: a
+            // second row duplicates the connection and used to strand the old
+            // one in "Åtgärd krävs" forever. 409 with the existing id lets
+            // the client offer "förnya i stället". An ACTIVE row never
+            // triggers the guard: two legitimate logins at the same bank
+            // (disjoint account sets, e.g. privat + företag) must remain
+            // creatable through the UI, and the callback's supersede leaves
+            // non-overlapping account sets alone. force_new stays as the
+            // deliberate escape hatch. Runs AFTER the sweep so a
+            // never-activated zombie cannot block a legitimate fresh connect.
+            if (forceNew !== true) {
+              type EstablishedRow = {
+                id: string
+                status: string
+                consent_expires?: string | null
+                accounts_data?: StoredAccount[] | null
+              }
+              const findEstablishedRow = async (): Promise<EstablishedRow | null> => {
+                const { data } = await supabase
+                  .from('bank_connections')
+                  .select('id, status, consent_expires, accounts_data')
+                  .eq('company_id', companyId)
+                  .eq('aggregator', ENABLE_BANKING_AGGREGATOR)
+                  .eq('bank_name', resolvedAspspName)
+                  .in('status', ['expired', 'error', 'pending_selection'])
+                  .order('created_at', { ascending: false })
+                  .limit(1)
+                  .maybeSingle()
+                return data as EstablishedRow | null
+              }
+              let establishedRow = await findEstablishedRow()
+
+              // A connection waiting for account selection that leaves nothing
+              // to pick is not one to finish or renew: the consent reached only
+              // accounts another company already books (a login for the wrong
+              // company) or none at all. Resuming it reopened an empty picker
+              // from every surface, with no way to log in again. This login
+              // replaces it, removed the way "Ta bort anslutningen" removes it
+              // before the bank is asked for anything. Bounded so a removal
+              // that somehow did not take cannot spin.
+              for (
+                let removed = 0;
+                removed < 3 &&
+                establishedRow?.status === 'pending_selection' &&
+                !hasSelectableAccounts(establishedRow.accounts_data);
+                removed++
+              ) {
+                log.info('[enable-banking] Fresh connect replaces a connection with nothing to pick', {
+                  existing_id: establishedRow.id,
+                  bank: resolvedAspspName,
+                  account_count: establishedRow.accounts_data?.length ?? 0,
+                })
+                try {
+                  await retireBankConnection({
+                    supabase,
+                    companyId,
+                    userId: ctx.userId,
+                    connectionId: establishedRow.id,
+                    log,
+                    emit: ctx.emit,
+                  })
+                } catch (error) {
+                  return errorResponse(error, log)
+                }
+                establishedRow = await findEstablishedRow()
+              }
+
+              // A 'pending_selection' row is not dead: the bank is already
+              // authorized and only the account choice is missing (the user
+              // skipped or left the picker). "Förnya samtycke" is the wrong
+              // remedy and is not even offered on such a row, so the generic
+              // answer below left the user with a connection they could
+              // neither finish nor replace. Name the real next step and hand
+              // back the row id so every client can open account selection
+              // for it, even one whose own list does not show the row. Kept
+              // a 409 on purpose: a stale client that treated a 200 as "go to
+              // authorization_url" would navigate to undefined. A row whose
+              // consent has already lapsed has nothing to resume and falls
+              // through to the renewal answer.
+              const waitingRow = establishedRow
+              const consentStillValid =
+                !waitingRow?.consent_expires ||
+                new Date(waitingRow.consent_expires).getTime() > Date.now()
+              if (waitingRow?.status === 'pending_selection' && consentStillValid) {
+                log.info('[enable-banking] Fresh connect meets a connection waiting for account selection', {
+                  existing_id: waitingRow.id,
+                  bank: resolvedAspspName,
+                })
+                return NextResponse.json(
+                  {
+                    error: `Du har redan anslutit ${resolvedAspspName}. Välj vilka konton som ska synkas för att slutföra kopplingen.`,
+                    code: 'PENDING_SELECTION',
+                    existing_connection_id: waitingRow.id,
+                  },
+                  { status: 409 }
+                )
+              }
+
+              if (establishedRow) {
+                log.info('[enable-banking] Rejecting fresh connect: dead connection needs renewal', {
+                  existing_id: establishedRow.id,
+                  existing_status: establishedRow.status,
+                  bank: resolvedAspspName,
+                })
+                return NextResponse.json(
+                  {
+                    error: `Du har redan en koppling till ${resolvedAspspName} som behöver förnyas. Använd Förnya samtycke på kopplingen i stället.`,
+                    code: 'EXISTING_CONNECTION',
+                    existing_connection_id: establishedRow.id,
+                  },
+                  { status: 409 }
+                )
+              }
+            }
+          }
+
+          const redirectUrl = `${process.env.NEXT_PUBLIC_APP_URL}/api/extensions/enable-banking/callback`
+
+          // The host the user started from. Their session lives only there
+          // (cookies are per host) while redirectUrl stays the canonical
+          // callback registered with Enable Banking, so the callback reads
+          // this back to return the browser home. Validated against the
+          // brands table: an unregistered Host header collapses to the
+          // canonical origin, as does a failed lookup (a wrong return host
+          // costs one bounce; a failed connect start costs the whole flow).
+          const oauthOrigin = await resolveRequestAppOrigin(request, {
+            onLookupFailure: 'canonical',
+          })
+
+          // Generate cryptographic state token for CSRF protection
+          const oauthState = crypto.randomUUID()
+
+          if (isReconnect && existing) {
+            // Persist the CSRF state to the existing row BEFORE asking the bank
+            // to start an authorization. The OAuth callback locates this row only
+            // by oauth_state, so writing it first guarantees that once the bank
+            // holds a session bound to this state a matching row already exists.
+            // If startAuthorization ran first and this UPDATE then failed, the
+            // bank session would be orphaned with no row to complete it.
+            //
+            // Reuse the SAME row: the callback drives it back to
+            // pending_selection → active, so existing transactions and the
+            // cash_accounts mirror stay linked. Deliberately keep status
+            // 'expired' (NOT 'pending') during the round-trip: this row's
+            // created_at is old and the cron deletes stale 'pending' rows after
+            // 1h: a reconnect must not be eligible for that. Staying 'expired'
+            // also keeps it visible in "Åtgärd krävs" so an abandoned reconnect
+            // is recoverable. The callback's oauth_state lookup accepts 'expired'.
+            const { error: stateError } = await supabase
+              .from('bank_connections')
+              .update({
+                oauth_state: oauthState,
+                oauth_origin: oauthOrigin,
+                status: 'expired',
+                // session_id is deliberately KEPT here. The callback needs the
+                // session being replaced to carry the renewed consent across to
+                // sibling companies sharing it (lib/session-sharing.ts); nulling
+                // it made the renewal invisible and left the siblings pointing
+                // at a session the bank had just superseded. 'expired' already
+                // marks the row dead, and the probe pass skips expired rows.
+                error_message: null,
+                psu_type: psuType,
+              })
+              .eq('id', existing.id)
+              .eq('company_id', companyId)
+
+            if (stateError) {
+              log.error('[enable-banking] Database error staging reconnect state', {
+                errorMessage: stateError.message,
+                errorCode: stateError.code,
+                connection_id: existing.id,
+                user_id: ctx.userId,
+              })
+              throw new Error(`Failed to update connection: ${stateError.message}`)
+            }
+
+            // Keep the old consent available until the callback commits its
+            // replacement and renews siblings. This expired row deliberately
+            // retains session_id for that fan-out, so it is still a holder.
+
+            const { url, authorization_id } = await startAuthorization(
+              resolvedAspspName,
+              resolvedAspspCountry,
+              redirectUrl,
+              oauthState,
+              psuType,
+              authMethod,
+              companyId,
+              credentials
+            )
+
+            // Record the bank's authorization_id for audit/traceability. The
+            // callback matches on oauth_state alone (already persisted above), so
+            // a failure here cannot orphan the flow: log and continue.
+            const { error: authIdError } = await supabase
+              .from('bank_connections')
+              .update({ authorization_id })
+              .eq('id', existing.id)
+              .eq('company_id', companyId)
+
+            if (authIdError) {
+              log.warn('[enable-banking] Could not persist authorization_id on reconnect (non-fatal)', {
+                errorMessage: authIdError.message,
+                connection_id: existing.id,
+              })
+            }
+
+            return NextResponse.json({
+              connection_id: existing.id,
+              authorization_url: url,
+            })
+          }
+
+          // Fresh connect: create the bank authorization, then persist the new
+          // row carrying its oauth_state so the callback can find it.
+          const { url, authorization_id } = await startAuthorization(
+            resolvedAspspName,
+            resolvedAspspCountry,
+            redirectUrl,
+            oauthState,
+            psuType,
+            authMethod,
+            companyId,
+            credentials
+          )
+
+          const { data: connection, error } = await supabase
+            .from('bank_connections')
+            .insert({
+              company_id: companyId,
+              user_id: ctx.userId,
+              provider: `${resolvedAspspName.toLowerCase().replace(/\s+/g, '-')}-${resolvedAspspCountry.toLowerCase()}`,
+              bank_name: resolvedAspspName,
+              authorization_id,
+              oauth_state: oauthState,
+              oauth_origin: oauthOrigin,
+              status: 'pending',
+              psu_type: psuType,
+            })
+            .select()
+            .single()
+
+          if (error) {
+            log.error('[enable-banking] Database error storing connection', {
+              errorMessage: error.message,
+              errorCode: error.code,
+              errorDetails: error.details,
+              user_id: ctx.userId,
+              bank: resolvedAspspName,
+            })
+            throw new Error(`Failed to store connection: ${error.message}`)
+          }
+
+          return NextResponse.json({
+            connection_id: connection.id,
+            authorization_url: url,
+          })
+        } catch (error) {
+          log.error('[enable-banking] Connect handler error', {
+            message: error instanceof Error ? error.message : String(error),
+            stack: error instanceof Error ? error.stack : undefined,
+            name: error instanceof Error ? error.name : undefined,
+            user_id: ctx.userId,
+            aspsp_name,
+            aspsp_country,
+          })
+          return NextResponse.json(
+            { error: error instanceof Error ? error.message : 'Connection failed' },
+            { status: 500 }
+          )
+        }
+      },
+    },
+    {
+      method: 'POST',
+      path: '/sync',
+      // A viewer syncs too, on purpose: the handler gives it rawInsertOnly,
+      // so its rows land uncategorised and nothing is booked.
+      viewerMay: true,
+      handler: async (request: Request, ctx: ExtensionContext) => {
+        const log = ctx.log
+        const supabase = ctx.supabase
+
+        const companyId = ctx.companyId
+
+        const blocked = await requireCapability(supabase, companyId, CAPABILITY.bank_sync)
+        if (blocked) return blocked
+
+        const rl = await checkRateLimit({
+          prefix: 'enable-banking:sync',
+          identifier: ctx.userId,
+          ...RATE_LIMIT_SYNC,
+        })
+        if (!rl.ok) return rl.response!
+
+        // Default 120 days: most callers (Sync Now button, post-activation gap fill)
+        // want a deep refresh, not a 30-day blip. Cron uses 7-day incrementals separately.
+        // Bank may still cap at ~90 days per PSD2 without fresh SCA: asking for more
+        // is harmless and surfaces whatever the ASPSP is willing to return.
+        const { connection_id, days_back: rawDaysBack = 120 } = await request.json()
+        const days_back = Math.min(Math.max(1, rawDaysBack), 365)
+
+        const { data: connection, error: connectionError } = await supabase
+          .from('bank_connections')
+          .select('*')
+          .eq('id', connection_id)
+          .eq('company_id', companyId)
+          // An Open Payments connection is synced through its own route
+          // (/api/bank/open-payments/connections/:id/sync), never through here.
+          .eq('aggregator', ENABLE_BANKING_AGGREGATOR)
+          .single()
+
+        if (connectionError || !connection) {
+          return NextResponse.json({ error: 'Connection not found' }, { status: 404 })
+        }
+
+        // The Enable Banking feed is over (lib/bank-feed/switch-campaign.ts):
+        // one typed refusal, no provider call, the row left as it is. The
+        // sentence is the toast; switch_url is where the person continues.
+        if (enableBankingSunset()) {
+          return NextResponse.json(
+            {
+              error: ENABLE_BANKING_SUNSET_MESSAGE,
+              code: 'ENABLE_BANKING_SUNSET',
+              retryable: false,
+              connection_id: connection.id,
+              switch_url: switchDeepLink(connection.id),
+            },
+            { status: 410 }
+          )
+        }
+
+        // 'error' is retryable: a transient upstream failure (e.g. ASPSP_ERROR)
+        // parks the connection in 'error' while the PSD2 session is still
+        // alive, so the UI's "Försök igen" must be allowed through; a
+        // successful sync below restores 'active'. 'expired' stays rejected:
+        // a dead consent needs re-authorization via /connect, not a retry.
+        if (connection.status !== 'active' && connection.status !== 'error') {
+          return NextResponse.json({ error: 'Connection is not active' }, { status: 400 })
+        }
+
+        const signer = presentPerson(request, companyId)
+
+        // The bank rate-limited this consent (here, through a sibling company
+        // on the same session, the cron or an agent): a person is never put
+        // on the ordinary 15-minute lease, but a call the bank will refuse
+        // only spends quota, so this one is answered from the held cooldown.
+        // A person present is let through: the hold guards the background
+        // budget their read does not draw on. Should the bank refuse them
+        // too, its 429 is answered and held below as before.
+        const rateLimitedUntil = signer ? null : rateLimitHoldUntil(connection, Date.now())
+        if (rateLimitedUntil !== null) {
+          return bankRateLimitedResponse(connection.id, rateLimitedUntil, Date.now())
+        }
+
+        const syncStartedAt = new Date().toISOString()
+        try {
+          // Clone account observations; sync only the enabled subset.
+          // undefined enabled === true for back-compat with rows that predate
+          // the per-account toggle. A mirror card account is never fetched,
+          // even one an old row still has switched on (isSyncedAccount).
+          const allAccounts = (connection.accounts_data as StoredAccount[] || []).map(a => ({ ...a }))
+          const accounts = allAccounts.filter(isSyncedAccount)
+
+          if (accounts.length === 0) {
+            return NextResponse.json(
+              { error: 'Inga konton är valda för synkning. Öppna Välj konton för att aktivera minst ett.' },
+              { status: 400 }
+            )
+          }
+
+          // Hold the shared sync lease without checking it: a person asking
+          // for a sync is never put on a cooldown, but the cron and the
+          // agent-triggered sync stay off this connection meanwhile.
+          // Best effort: a courtesy to the automatic paths must never fail
+          // the sync the user asked for.
+          await holdSyncLease(supabase, { connectionId: connection.id }, Date.now() + SYNC_COOLDOWN_MS).catch(
+            (leaseError: unknown) => {
+              log.warn('[enable-banking] Sync: could not hold the sync lease', {
+                connection_id,
+                message: leaseError instanceof Error ? leaseError.message : String(leaseError),
+              })
+            },
+          )
+
+          const toDate = new Date().toISOString().split('T')[0]
+          const fromDate = new Date(Date.now() - days_back * 24 * 60 * 60 * 1000)
+            .toISOString()
+            .split('T')[0]
+          // Viewers get rawInsertOnly: rows only, no categorization.
+          const { data: membership } = await supabase
+            .from('company_members')
+            .select('role')
+            .eq('company_id', companyId)
+            .eq('user_id', ctx.userId)
+            .maybeSingle()
+          const isViewer = membership?.role === 'viewer'
+
+          const outcome = await runConnectionSync({
+            supabase,
+            companyId,
+            userId: ctx.userId,
+            connection,
+            accounts,
+            fromDate,
+            toDate,
+            lookbackDays: days_back,
+            rawInsertOnly: isViewer,
+            ingest: ctx.services.ingestTransactions,
+            startedAt: syncStartedAt,
+            signer,
+            log,
+          })
+          const totalImported = outcome.imported
+          const totalDuplicates = outcome.duplicates
+          const syncedAt = outcome.completedAt
+          // A bank that refused the requested window answered a narrower one;
+          // say so instead of reporting a truncated sync as complete (#2202).
+          const historyFrom = outcome.historyFrom
+
+          return NextResponse.json({
+            imported: totalImported,
+            duplicates: totalDuplicates,
+            last_synced_at: syncedAt,
+            requested_from: fromDate,
+            history_narrowed: historyFrom !== null,
+            history_from: historyFrom,
+            // The bank had not handed out every page when the read stopped:
+            // the window is incomplete, never "Synkronisering klar" (PH 195).
+            incomplete: outcome.truncated,
+            // Entries the bank sent but has not booked: a sync that imported
+            // nothing says why (PH 221).
+            not_booked: outcome.notBooked,
+            // Booked entries in another currency than the account's, set
+            // aside instead of failing the sync (crm#1767).
+            other_currency: outcome.otherCurrency,
+          })
+        } catch (error) {
+          // One durable row per failed sync, whichever branch below answers
+          // (feedback seq 340107). status is the row's state after this
+          // handler: expired for a dead session, unchanged otherwise.
+          const emitFailed =
+            ctx.emit ??
+            (await import('@/lib/events/bus')).eventBus.emit.bind((await import('@/lib/events/bus')).eventBus)
+          await emitBankSyncFailed(emitFailed, {
+            connectionId: connection.id,
+            companyId,
+            userId: ctx.userId,
+            bankName: connection.bank_name,
+            status: error instanceof SessionExpiredError ? 'expired' : connection.status,
+            trigger: 'manual',
+            error,
+          })
+          if (isBankRoutingConflict(error)) {
+            // The account selection no longer matches the bound cash account:
+            // the 409 carries the picker advice (BANK_INGEST_ROUTE_UNRESOLVED),
+            // and the row stores it too so the panel keeps saying it after the
+            // toast is gone. Status stays as it is; the next successful sync
+            // clears the message.
+            if (isBankRouteUnresolved(error)) {
+              await persistBankRouteNeedsConfiguration(supabase, { companyId, connectionId: connection.id }).catch(
+                (persistError: unknown) => log.warn('[enable-banking] Sync: could not store the account selection advice', {
+                  connection_id: connection.id,
+                  message: persistError instanceof Error ? persistError.message : String(persistError),
+                }),
+              )
+            }
+            return errorResponse(error, log)
+          }
+          // A bank 429 keeps every path away for hours, not minutes. The hold
+          // covers every connection on the session, which crosses companies:
+          // RLS limits a user update to the active company, so this one write
+          // takes the service-role client.
+          const failedAt = Date.now()
+          const cooldownMs = rateLimitCooldownMs(error)
+          if (cooldownMs !== null) {
+            const { createServiceClient } = await import('@/lib/supabase/server')
+            await applyRateLimitCooldown(await createServiceClient(), connection, error, failedAt)
+            // Status, error_message and last_synced_at stay as they are: the
+            // consent is fine and nothing was synced. Never the body in the log.
+            log.warn('[enable-banking] Sync: bank rate limit', {
+              status: error instanceof AspspUnavailableError ? error.status : undefined,
+              rateLimit: error instanceof AspspUnavailableError ? error.rateLimit : undefined,
+              cooldownMs,
+              user_id: ctx.userId,
+              connection_id,
+              bankName: connection.bank_name,
+            })
+            return bankRateLimitedResponse(connection.id, failedAt + cooldownMs, failedAt)
+          }
+
+          // The bank refused a window it has answered before, or every
+          // narrower one: not a dead session and not a broken connection, so
+          // the row is left alone (no 'error', no renewal advice) and the
+          // client is told to try again later (#2202).
+          if (error instanceof AspspUnavailableError) {
+            log.warn('[enable-banking] Sync: bank unavailable, narrowing cannot help', {
+              reason: error.reason,
+              dateFrom: error.dateFrom,
+              status: error.status,
+              body: error.body,
+              user_id: ctx.userId,
+              connection_id,
+              bankName: connection.bank_name,
+            })
+            return NextResponse.json(
+              {
+                error: BANK_UNAVAILABLE_MESSAGE,
+                code: 'BANK_UNAVAILABLE',
+                retryable: true,
+                connection_id: connection.id,
+              },
+              { status: 503 }
+            )
+          }
+
+          // Enable Banking refused the application's credentials (a 401/403
+          // naming no session): about us, not this consent. The row keeps its
+          // status and gets no renewal advice; the person is told to try
+          // again later. Never the body in the log.
+          if (error instanceof ProviderCredentialError) {
+            log.warn('[enable-banking] Sync: application credentials refused', {
+              status: error.status,
+              user_id: ctx.userId,
+              connection_id,
+              bankName: connection.bank_name,
+            })
+            return NextResponse.json(
+              {
+                error: PROVIDER_CREDENTIALS_REFUSED_MESSAGE,
+                code: 'BANK_PROVIDER_UNAVAILABLE',
+                retryable: true,
+                connection_id: connection.id,
+              },
+              { status: 503 }
+            )
+          }
+
+          // The hosted-service hop failed (timeout, error envelope, contract
+          // mismatch): same treatment, the PSD2 session is not the problem
+          // and the row keeps whatever status it has.
+          if (error instanceof ConnectorSyncError) {
+            // Never the body: a hosted-service response can carry transaction and
+            // personal data, and this log line sits next to user/connection ids.
+            log.warn('[enable-banking] Sync: hosted-service hop failed', {
+              code: error.code,
+              status: error.status,
+              issues: error.issues,
+              bodyLength: error.body.length,
+              user_id: ctx.userId,
+              connection_id,
+              bankName: connection.bank_name,
+            })
+            return NextResponse.json(
+              {
+                error: CONNECTOR_UNAVAILABLE_MESSAGE,
+                code: 'CONNECTOR_UNAVAILABLE',
+                retryable: true,
+                connection_id: connection.id,
+              },
+              { status: 503 }
+            )
+          }
+
+          log.error('[enable-banking] Sync handler error', {
+            message: error instanceof Error ? error.message : String(error),
+            stack: error instanceof Error ? error.stack : undefined,
+            name: error instanceof Error ? error.name : undefined,
+            user_id: ctx.userId,
+            connection_id,
+            connectionStatus: connection.status,
+            bankName: connection.bank_name,
+          })
+
+          // A dead PSD2 session (closed/expired/invalid consent) can't be fixed
+          // by retrying: the user must re-authorize. Flip the connection to
+          // 'expired' so the UI surfaces the reconnect affordance, and tell the
+          // client re-auth is required (reauth_required) so it can offer a
+          // one-click "Förnya anslutning" instead of a dead-end error. No
+          // disconnect needed: /connect reconnects this same connection in place.
+          if (error instanceof SessionExpiredError) {
+            await persistBankSyncFailure(supabase, {
+              companyId,
+              connectionId: connection.id,
+              sessionId: connection.session_id,
+              startedAt: syncStartedAt,
+              status: 'expired',
+              message: REAUTH_REQUIRED_MESSAGE,
+            })
+            return NextResponse.json(
+              {
+                error: REAUTH_REQUIRED_MESSAGE,
+                code: 'SESSION_EXPIRED',
+                reauth_required: true,
+                connection_id: connection.id,
+              },
+              { status: 409 }
+            )
+          }
+
+          // Non-session failure: the settings panel toasts this error verbatim
+          // and renders error_message on the connection card, so both must be
+          // the short Swedish message: the raw Enable Banking body (an English
+          // JSON envelope) is already in the server log above. Refresh the
+          // stored error_message on rows already in 'error' so a failed retry
+          // replaces any stale raw body persisted by older code.
+          if (connection.status === 'error' && !(error instanceof BankSyncResultObsoleteError)) {
+            await persistBankSyncFailure(supabase, {
+              companyId,
+              connectionId: connection.id,
+              sessionId: connection.session_id,
+              startedAt: syncStartedAt,
+              status: 'error',
+              message: SYNC_FAILED_MESSAGE,
+            })
+          }
+
+          return NextResponse.json({ error: SYNC_FAILED_MESSAGE }, { status: 500 })
+        }
+      },
+    },
+    {
+      method: 'PATCH',
+      path: '/accounts',
+      handler: async (request: Request, ctx: ExtensionContext) => {
+        const log = ctx.log
+        const supabase = ctx.supabase
+
+        // company_id must come from the verified extension context, never fall
+        // back to user.id (which is a different identifier dimension and would
+        // silently mis-scope queries in multi-tenant deployments).
+        const companyId = ctx.companyId
+
+        const rl = await checkRateLimit({
+          prefix: 'enable-banking:accounts',
+          identifier: ctx.userId,
+          ...RATE_LIMIT_ACCOUNTS,
+        })
+        if (!rl.ok) return rl.response!
+
+        const body = await request.json().catch(() => null)
+        const connection_id = body?.connection_id
+        const enabled_uids = body?.enabled_uids
+        const rawLookback = body?.initial_lookback_days
+        const rawLookbackFromDate = body?.initial_lookback_from_date
+        const account_mappings = body?.account_mappings
+
+        if (typeof connection_id !== 'string' || !connection_id) {
+          return NextResponse.json({ error: 'connection_id krävs' }, { status: 400 })
+        }
+        if (!Array.isArray(enabled_uids) || !enabled_uids.every(u => typeof u === 'string')) {
+          return NextResponse.json({ error: 'enabled_uids måste vara en lista av strängar' }, { status: 400 })
+        }
+        if (enabled_uids.length === 0) {
+          return NextResponse.json(
+            { error: 'Välj minst ett konto, eller koppla bort banken om inga konton ska synkas.' },
+            { status: 400 }
+          )
+        }
+        if (enabled_uids.length > MAX_ENABLED_UIDS) {
+          return NextResponse.json(
+            { error: `Max ${MAX_ENABLED_UIDS} konton per anslutning.` },
+            { status: 400 }
+          )
+        }
+
+        // account_mappings is optional. When present, it's an array of
+        // { uid, ledger_account } pairs that route per-account ingest to a
+        // specific BAS account (e.g. EUR account → 1932 instead of the default 1930).
+        // Restrict to BAS class 19 (kassa/bank). Accepting e.g. 3001 (revenue)
+        // or 2640 (input VAT) here would silently misroute every bank-side
+        // journal-entry leg into a revenue/VAT account, corrupting both the
+        // ledger and momsdeklaration. The chart-of-accounts existence check
+        // below is necessary but not sufficient: those accounts likely do
+        // exist in the chart, but they're the wrong class.
+        const BAS_ACCOUNT_PATTERN = /^19[0-9]{2}$/
+        type AccountMapping = { uid: string; ledger_account?: string | null }
+        let mappings: AccountMapping[] = []
+        if (account_mappings !== undefined) {
+          if (!Array.isArray(account_mappings)) {
+            return NextResponse.json(
+              { error: 'account_mappings måste vara en lista' },
+              { status: 400 }
+            )
+          }
+          for (const m of account_mappings) {
+            if (!m || typeof m !== 'object' || typeof m.uid !== 'string') {
+              return NextResponse.json(
+                { error: 'account_mappings: varje post kräver uid (sträng)' },
+                { status: 400 }
+              )
+            }
+            if (m.ledger_account != null && (typeof m.ledger_account !== 'string' || !BAS_ACCOUNT_PATTERN.test(m.ledger_account))) {
+              return NextResponse.json(
+                { error: 'account_mappings: ledger_account måste vara ett BAS-konto i klass 19 (1900-1999)' },
+                { status: 400 }
+              )
+            }
+          }
+          mappings = account_mappings as AccountMapping[]
+        }
+
+        // initial_lookback_days only applies on the pending_selection→active transition.
+        // Default 120; clamp to [30, 365]. Ignored for selection edits.
+        // PSD2 obliges ASPSPs to ~90 days without fresh SCA, but many Swedish banks
+        // return more if asked: request 120 and accept whatever the bank gives back.
+        //
+        // If the client sent initial_lookback_from_date (preferred for fiscal-year-anchored
+        // backfills), derive days from that and reject future dates outright. Otherwise
+        // fall back to initial_lookback_days (or the 120-day default).
+        if (typeof rawLookbackFromDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rawLookbackFromDate)) {
+          const from = new Date(rawLookbackFromDate + 'T00:00:00Z')
+          if (!Number.isFinite(from.getTime())) {
+            return NextResponse.json(
+              { error: 'initial_lookback_from_date är inte ett giltigt datum.' },
+              { status: 400 }
+            )
+          }
+          const diffMs = Date.now() - from.getTime()
+          const daysFromDate = Math.ceil(diffMs / (24 * 60 * 60 * 1000))
+          if (daysFromDate <= 0) {
+            return NextResponse.json(
+              { error: 'initial_lookback_from_date måste ligga i det förflutna.' },
+              { status: 400 }
+            )
+          }
+        }
+        const initialLookbackDays = (() => {
+          if (typeof rawLookbackFromDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rawLookbackFromDate)) {
+            const from = new Date(rawLookbackFromDate + 'T00:00:00Z')
+            // Future/invalid dates already rejected above; days > 0 is guaranteed.
+            const diffMs = Date.now() - from.getTime()
+            const days = Math.ceil(diffMs / (24 * 60 * 60 * 1000))
+            return Math.min(365, Math.max(1, days))
+          }
+          const n = typeof rawLookback === 'number' && Number.isFinite(rawLookback) ? rawLookback : 120
+          return Math.min(365, Math.max(30, Math.round(n)))
+        })()
+
+        let snapshot: Awaited<ReturnType<typeof readBankConfiguration>>
+        try {
+          snapshot = await readBankConfiguration(supabase, companyId, connection_id)
+        } catch (error) {
+          return errorResponse(error, log)
+        }
+        const connection = snapshot.connection
+
+        // Saving here starts an Enable Banking backfill: an Open Payments
+        // connection is configured through its own route instead.
+        if (aggregatorOf(connection as { aggregator?: string | null }) !== ENABLE_BANKING_AGGREGATOR) {
+          return NextResponse.json({ error: 'Connection not found' }, { status: 404 })
+        }
+
+        if (connection.status !== 'pending_selection' && connection.status !== 'active') {
+          return NextResponse.json(
+            { error: 'Anslutningen kan inte konfigureras i nuvarande status.' },
+            { status: 400 }
+          )
+        }
+
+        const existing = (connection.accounts_data as StoredAccount[] || []).map(a => ({ ...a }))
+        const knownUids = new Set(existing.map(a => a.uid))
+        const unknownUids = enabled_uids.filter(uid => !knownUids.has(uid))
+        if (unknownUids.length > 0) {
+          return NextResponse.json(
+            { error: 'Ett eller flera konton kunde inte hittas.', unknown_uids: unknownUids },
+            { status: 400 }
+          )
+        }
+
+        // Mirror the enabled_uids guard for account_mappings: without this,
+        // a typo'd UID in the mapping list is silently dropped (the entry
+        // never lands in the resulting accounts_data) while the response is
+        // still 200, leaving the client to believe the mapping was applied.
+        const unknownMappingUids = mappings.map(m => m.uid).filter(uid => !knownUids.has(uid))
+        if (unknownMappingUids.length > 0) {
+          return NextResponse.json(
+            { error: 'account_mappings innehåller okända konto-uid.', unknown_uids: unknownMappingUids },
+            { status: 400 }
+          )
+        }
+
+        // A card account that only mirrors the main account is never switched
+        // on, whatever the client sent (lib/bank-sync/mirror-card-account.ts):
+        // syncing it adds an opposite-sign twin of every card purchase that
+        // can be neither booked nor deleted. It stays off and gets no ledger,
+        // and one that was switched on before this rule is turned off here.
+        // The pickers no longer offer it; this is what makes that a rule.
+        const mirrorCardUids = new Set(existing.filter(isMirrorCardAccount).map(a => a.uid))
+        const selectedUids = enabled_uids.filter(uid => !mirrorCardUids.has(uid))
+        if (selectedUids.length === 0) {
+          return NextResponse.json(
+            { error: 'Välj minst ett konto, eller koppla bort banken om inga konton ska synkas.' },
+            { status: 400 }
+          )
+        }
+        mappings = mappings.filter(m => !mirrorCardUids.has(m.uid))
+
+        // Verify any provided ledger_account values actually exist in the
+        // company's chart of accounts. Prevents users from typing arbitrary
+        // numbers via the API and breaking journal entry creation later.
+        const requestedLedgerAccounts = mappings
+          .map(m => m.ledger_account)
+          .filter((a): a is string => typeof a === 'string')
+        if (requestedLedgerAccounts.length > 0) {
+          const { data: chartRows, error: chartReadError } = await supabase
+            .from('chart_of_accounts')
+            .select('account_number')
+            .eq('company_id', companyId)
+            .in('account_number', requestedLedgerAccounts)
+          if (chartReadError) return errorResponse(chartReadError, log)
+          const validAccountNumbers = new Set((chartRows || []).map(r => r.account_number as string))
+          const invalid = requestedLedgerAccounts.filter(a => !validAccountNumbers.has(a))
+          if (invalid.length > 0) {
+            return NextResponse.json(
+              {
+                error: 'Ett eller flera bokföringskonton finns inte i kontoplanen.',
+                invalid_accounts: invalid,
+              },
+              { status: 400 }
+            )
+          }
+        }
+
+        const enabledSet = new Set(selectedUids)
+        const mappingsByUid = new Map(mappings.map(m => [m.uid, m]))
+        let updatedAccounts: StoredAccount[] = existing.map(a => {
+          const mapping = mappingsByUid.get(a.uid)
+          const next: StoredAccount = {
+            ...a,
+            enabled: enabledSet.has(a.uid),
+            // Apply ledger_account from mapping when present. Explicit null clears it.
+            // Absent mapping leaves the existing ledger_account untouched (back-compat
+            // with selection-edit calls that don't include account_mappings).
+            ...(mapping
+              ? { ledger_account: mapping.ledger_account ?? undefined }
+              : {}),
+          }
+          // Enabling an account is the deliberate takeover the callback's
+          // guard flags exist to force: once made, the flags are stale (the
+          // account syncs HERE now) and would keep rendering a false
+          // "synkas i annat bolag" note in every later picker.
+          if (next.enabled) {
+            delete next.claimed_by_company_id
+            delete next.claimed_by_company_name
+            delete next.deselected_elsewhere
+          }
+          return next
+        })
+
+        // Accounts the callback guard left disabled AND unmirrored (no ledger
+        // anywhere) stay that way through a save that does not enable them:
+        // allocating a 19xx slot and upserting a cash_accounts row for a
+        // still-disabled claimed account would recreate exactly the state the
+        // guard exists to prevent (another company's IBAN and name in this
+        // company's chart and routing table), one screen after the callback
+        // avoided it. Disabled accounts that already have a ledger or a
+        // mirrored row keep the existing behavior: their row's enabled flag
+        // must still flip off.
+        const neverMirroredDisabledUids = new Set<string>()
+
+        // Resolve the effective ledger for every account and report obvious
+        // collisions before submitting the complete selection. The database
+        // rechecks all claims and physical identities under its locks.
+        const { resolvePsd2LedgerAccount, getRevokedConnectionIds } =
+          await import('@/lib/cash-accounts/service')
+
+        // name and the connection's bank name only serve the refusal below:
+        // a conflict names the bank account that holds the ledger.
+        const { data: companyCashRows, error: cashReadError } = await supabase
+          .from('cash_accounts')
+          .select('id, external_uid, bank_connection_id, ledger_account, iban, currency, enabled, name, bank_connection:bank_connections(bank_name)')
+          .eq('company_id', companyId)
+        if (cashReadError) return errorResponse(cashReadError, log)
+        // The client types the many-to-one embed as an array; PostgREST returns
+        // one object (lib/reference-data/fetchers.ts casts the same way).
+        const cashRows = (companyCashRows ?? []) as unknown as Array<{
+          id: string
+          external_uid: string | null
+          bank_connection_id: string | null
+          ledger_account: string
+          iban: string | null
+          currency: string
+          enabled: boolean | null
+          name?: string | null
+          bank_connection?: { bank_name: string | null } | null
+        }>
+
+        // Rows that already represent one of THIS connection's accounts, matched
+        // on IBAN rather than on the provider uid. After a re-authorization (new
+        // uids) or a fresh connect to an already-connected bank (new connection
+        // row), these are the user's own mappings wearing a stale owner: they
+        // must not be treated as another bank's territory, and the mirror pass
+        // below promotes them in place instead of inserting a second row.
+        const reuseRowByUid = new Map<string, { id: string; ledger_account: string }>()
+        const ownIbanRowIds = new Set<string>()
+        for (const a of updatedAccounts) {
+          const physical = physicalAccountKey(a)
+          const matches = physical ? cashRows.filter(r => physicalAccountKey(r) === physical) : []
+          for (const match of matches) ownIbanRowIds.add(match.id)
+          const row = matches.find(r => r.ledger_account === a.ledger_account) ?? matches[0]
+          if (row) reuseRowByUid.set(a.uid, row)
+        }
+        const existingLedgerByUid = new Map(
+          cashRows
+            .filter(r => r.bank_connection_id === connection.id && r.external_uid)
+            .map(r => [r.external_uid as string, r.ledger_account])
+        )
+        // Slots held by OTHER connections' PSD2 accounts - an explicit mapping
+        // onto one of those would violate the unique constraint. Manual rows
+        // are not foreign: upsertFromPsd2 promotes them in place. Rows held by
+        // a REVOKED connection are not foreign either: those are orphaned
+        // leftovers (disconnect predating the claim release, or a lost demote)
+        // and upsertFromPsd2 promotes them in place too. Excluding them here
+        // is the self-heal path for companies whose bank was disconnected
+        // before disconnect started releasing ledger claims.
+        //
+        // Only ENABLED foreign rows count as live claims. A row whose account
+        // was unchecked in that connection's picker is not being synced onto
+        // the ledger; it keeps the slot only until someone who is syncing asks
+        // for it (the release pass below hands it over). This mirrors how
+        // session sharing already treats claims (see lib/session-sharing.ts).
+        const foreignConnectionIds = [
+          ...new Set(
+            cashRows
+              .filter(r => r.bank_connection_id !== null && r.bank_connection_id !== connection.id)
+              .map(r => r.bank_connection_id as string)
+          ),
+        ]
+        const revokedConnectionIds = await getRevokedConnectionIds(
+          supabase,
+          companyId,
+          foreignConnectionIds
+        )
+        const foreignConnectedRows = cashRows.filter(
+          r =>
+            r.bank_connection_id !== null &&
+            r.bank_connection_id !== connection.id &&
+            !revokedConnectionIds.has(r.bank_connection_id) &&
+            r.enabled !== false &&
+            // Same IBAN as one of this connection's accounts: the same
+            // physical account under a stale owner, not a foreign claim.
+            !ownIbanRowIds.has(r.id)
+        )
+        const foreignConnectedLedgers = new Set(foreignConnectedRows.map(r => r.ledger_account))
+
+        const effectiveLedgerByUid = new Map<string, string>()
+        const usedLedgers = new Set<string>()
+        const duplicateLedgers = new Set<string>()
+        const conflictingLedgers = new Set<string>()
+
+        // First pass: CHECKED accounts with an explicit or previously mirrored
+        // ledger. These are the hard claims: two of them on one ledger is a
+        // user error (400), and one of them on a ledger another connection is
+        // syncing onto is a conflict (400).
+        for (const a of updatedAccounts) {
+          if (!enabledSet.has(a.uid)) continue
+          const ledger = a.ledger_account ?? existingLedgerByUid.get(a.uid)
+          if (!ledger) continue
+          if (usedLedgers.has(ledger)) duplicateLedgers.add(ledger)
+          if (foreignConnectedLedgers.has(ledger) && existingLedgerByUid.get(a.uid) !== ledger) {
+            conflictingLedgers.add(ledger)
+          }
+          usedLedgers.add(ledger)
+          effectiveLedgerByUid.set(a.uid, ledger)
+        }
+
+        // UNCHECKED accounts hold their ledger only as a soft claim: the slot
+        // stays theirs (so re-checking lands back on the same BAS account and
+        // the row's enabled flag flips off in the mirror) unless a checked
+        // account wants it, in which case they yield. Without this, moving
+        // 1930 from the wrong bank account to the right one was impossible:
+        // the picker hides the ledger dropdown for unchecked rows, the
+        // unchecked row still counted as a claim, and disconnect + reconnect
+        // re-claims the same rows by IBAN, so every route ended in a 400.
+        const yieldedUids = new Set<string>()
+        for (const a of updatedAccounts) {
+          if (enabledSet.has(a.uid)) continue
+          const ledger =
+            a.ledger_account ??
+            existingLedgerByUid.get(a.uid) ??
+            reuseRowByUid.get(a.uid)?.ledger_account
+          if (!ledger) {
+            // See neverMirroredDisabledUids above: a disabled account that has
+            // never held a ledger or a mirrored row gets neither allocated nor
+            // mirrored by this save.
+            neverMirroredDisabledUids.add(a.uid)
+            continue
+          }
+          const contested =
+            usedLedgers.has(ledger) ||
+            (foreignConnectedLedgers.has(ledger) && existingLedgerByUid.get(a.uid) !== ledger)
+          if (contested) {
+            yieldedUids.add(a.uid)
+            continue
+          }
+          usedLedgers.add(ledger)
+          effectiveLedgerByUid.set(a.uid, ledger)
+        }
+
+        if (duplicateLedgers.size > 0) {
+          return NextResponse.json(
+            {
+              error: 'Flera bankkonton kan inte bokföras på samma konto. Välj olika bokföringskonton.',
+              duplicate_accounts: [...duplicateLedgers],
+            },
+            { status: 400 }
+          )
+        }
+        if (conflictingLedgers.size > 0) {
+          // Name the bank account on each contested ledger and the way out
+          // (crm#1021): "used by another connection" alone left the user
+          // guessing which account and where to change it.
+          const holders = [...conflictingLedgers].sort().map(ledger => {
+            const holder = foreignConnectedRows.find(r => r.ledger_account === ledger)
+            return {
+              ledger,
+              label: bankAccountLabel({
+                name: holder?.name,
+                bank_name: holder?.bank_connection?.bank_name,
+                iban_last4: ibanLast4(holder?.iban),
+              }),
+            }
+          })
+          return NextResponse.json(
+            {
+              error: ledgerSyncedElsewhereMessage(holders),
+              conflicting_accounts: [...conflictingLedgers],
+            },
+            { status: 400 }
+          )
+        }
+
+        // Second pass: allocate a free slot for CHECKED accounts with no ledger
+        // at all (legacy connections mirrored before allocation existed, or
+        // mappings explicitly cleared). Unchecked accounts were all settled
+        // above: kept, yielded, or never mirrored. This is preparation only;
+        // allocation failure aborts before any configuration or chart write.
+        const unplaced = updatedAccounts.filter(a => enabledSet.has(a.uid) && !effectiveLedgerByUid.has(a.uid))
+        for (const a of unplaced) {
+          let allocated: string | null = null
+          try {
+            const resolved = await resolvePsd2LedgerAccount(supabase, companyId, ctx.userId, {
+              iban: a.iban,
+              bban: a.bban,
+              consent: unplaced,
+              currency: a.currency,
+              accountName: a.name,
+              exclude: usedLedgers,
+              prepareOnly: true,
+            })
+            allocated = resolved?.ledgerAccount ?? null
+            if (resolved?.reuseCashAccountId) {
+              reuseRowByUid.set(a.uid, { id: resolved.reuseCashAccountId, ledger_account: resolved.ledgerAccount })
+            }
+          } catch (allocErr) {
+            return errorResponse(allocErr, log)
+          }
+          if (!allocated) return errorResponse({ code: 'CONFLICT' }, log)
+          const ledger = allocated
+          usedLedgers.add(ledger)
+          effectiveLedgerByUid.set(a.uid, ledger)
+        }
+
+        // accounts_data mirrors the resolved assignment so the picker
+        // pre-fills reality on the next open. Skipped disabled accounts keep
+        // no assignment: their slot is only claimed if they are ever enabled.
+        // Yielded accounts lose theirs: the picker must not pre-fill a ledger
+        // that now belongs to another account.
+        for (const a of updatedAccounts) {
+          if (neverMirroredDisabledUids.has(a.uid)) continue
+          if (yieldedUids.has(a.uid)) {
+            delete a.ledger_account
+            continue
+          }
+          a.ledger_account = effectiveLedgerByUid.get(a.uid)
+        }
+
+        // The first import's window. Saved with the activation below, before
+        // any attempt, so a deferred, timed-out or failed inline import still
+        // gets the window the user picked from the cron (cron-lookback.ts),
+        // not its fixed 90 days.
+        const toDate = new Date().toISOString().split('T')[0]
+        const fromDate = new Date(Date.now() - initialLookbackDays * 24 * 60 * 60 * 1000)
+          .toISOString()
+          .split('T')[0]
+
+        // Release, chart creation, account promotion and routing commit together.
+        // The database retains observations that arrived after this read and
+        // refuses the complete save if its configuration snapshot changed.
+        let saved: Awaited<ReturnType<typeof saveBankAccountSelection>>
+        try {
+          saved = await saveBankAccountSelection(supabase, companyId, ctx.userId, connection.id, snapshot.token,
+            updatedAccounts.map(account => {
+              const reuse = reuseRowByUid.get(account.uid)
+              return {
+                uid: account.uid, enabled: account.enabled !== false, currency: account.currency,
+                ledger_account: account.ledger_account,
+                reuse_cash_account_id: reuse && reuse.ledger_account === account.ledger_account ? reuse.id : null,
+              }
+            }),
+            connection.status === 'pending_selection'
+              ? { requestedFrom: fromDate, lookbackDays: initialLookbackDays }
+              : undefined)
+        } catch (error) {
+          return errorResponse(error, log)
+        }
+        updatedAccounts = saved.accounts as StoredAccount[]
+        const newStatus = saved.status
+        log.info('[enable-banking] Account selection saved', {
+          connectionId: connection.id,
+          enabledCount: enabledSet.size,
+          totalCount: existing.length,
+          previousStatus: connection.status,
+          newStatus,
+          // Unused rows of unchecked accounts deleted when they gave their ledger up.
+          yieldedCashAccounts: saved.yielded ?? [],
+          userId: ctx.userId,
+          companyId,
+        })
+
+        try {
+          const emit = ctx.emit ?? (await import('@/lib/events/bus')).eventBus.emit.bind((await import('@/lib/events/bus')).eventBus)
+          await emit({
+            type: 'bank_connection.account_selection_changed',
+            payload: {
+              connectionId: connection.id,
+              bankName: (connection as { bank_name?: string | null }).bank_name ?? null,
+              previousStatus: connection.status,
+              newStatus,
+              enabledCount: enabledSet.size,
+              totalCount: existing.length,
+              userId: ctx.userId,
+              companyId,
+            },
+          })
+        } catch (emitError) {
+          log.error('[enable-banking] Failed to emit account selection event', {
+            errorMessage: emitError instanceof Error ? emitError.message : String(emitError),
+            connectionId: connection.id,
+            userId: ctx.userId,
+            companyId,
+          })
+        }
+
+        // Initial backfill on activation. Run inline so the user has data the
+        // moment they finish account selection: no 24h cron wait. Failures
+        // here don't fail the PATCH; the cron will retry on its next run
+        // (gated on initial_sync_completed_at IS NULL).
+        let initialSyncSummary: {
+          imported: number
+          duplicates: number
+          auto_matched: number
+          requested_from: string
+          returned_min_date: string | null
+          returned_max_date: string | null
+        } | null = null
+        let initialSyncError: string | null = null
+
+        // One writer per first import. The cron and the agent-triggered sync
+        // claim the shared lease (lib/sync-lease.ts) before they reach the
+        // bank, and so must this backfill: when the 60 s race below gives up,
+        // the backfill keeps running, and the next hourly cron (seeing
+        // initial_sync_completed_at IS NULL) used to start the same import
+        // beside it. Both derive the same external_ids, so the loser's insert
+        // hit the unique index and its sync failed before the balance refresh.
+        // Like theirs, the claim is never released: its 15-minute window
+        // outlasts this route's maxDuration, so it covers a backfill that
+        // outlives the response. When another sync holds the lease, that sync
+        // owns the connection now and the backfill is left to the cron,
+        // answered like a timeout. A claim that errors is treated the same
+        // way: running without the lease is exactly the race.
+        let initialSyncLeased = false
+        if (connection.status === 'pending_selection') {
+          try {
+            initialSyncLeased = await claimSyncLease(supabase, connection.id, Date.now())
+          } catch (leaseError) {
+            log.warn('[enable-banking] Could not claim the sync lease for the initial backfill', {
+              connectionId: connection.id,
+              message: leaseError instanceof Error ? leaseError.message : String(leaseError),
+            })
+          }
+          if (!initialSyncLeased) {
+            initialSyncError = INITIAL_SYNC_DEFERRED
+            log.info('[enable-banking] Inline initial backfill skipped: sync lease not taken, cron will run it', {
+              connectionId: connection.id,
+              userId: ctx.userId,
+              companyId,
+            })
+          }
+        }
+
+        if (initialSyncLeased) {
+          // Never a mirror card account, even one switched on (isSyncedAccount).
+          const accountsToSync = updatedAccounts.filter(isSyncedAccount)
+
+          const { data: membership } = await supabase
+            .from('company_members')
+            .select('role')
+            .eq('company_id', companyId)
+            .eq('user_id', ctx.userId)
+            .maybeSingle()
+          const isViewer = membership?.role === 'viewer'
+
+          log.info('[enable-banking] Starting inline initial backfill', {
+            connectionId: connection.id,
+            accountCount: accountsToSync.length,
+            lookbackDays: initialLookbackDays,
+            fromDate,
+            toDate,
+          })
+
+          try {
+            // This path also runs on RENEWAL (reconnect resets status to
+            // pending_selection), and a fresh consent often makes the bank
+            // release history the first connect never delivered, straight
+            // over an already-bookkept period: the runner's SIE-overlap guard
+            // links those rows instead of booking them again. The cron
+            // retries via initial_sync_completed_at IS NULL once the lease
+            // claimed above expires, so the 60 s budget only bounds the wait.
+            const outcome = await runConnectionSync({
+              supabase,
+              companyId,
+              userId: ctx.userId,
+              connection,
+              accounts: accountsToSync,
+              fromDate,
+              toDate,
+              lookbackDays: initialLookbackDays,
+              firstSync: true,
+              rawInsertOnly: isViewer,
+              ingest: ctx.services.ingestTransactions,
+              startedAt: new Date().toISOString(),
+              fetchTimeoutMs: 60_000,
+              // The person who just picked the accounts asked for this import.
+              signer: presentPerson(request, companyId),
+              log,
+            })
+            const summary = {
+              imported: outcome.imported,
+              duplicates: outcome.duplicates,
+              auto_matched: outcome.autoMatched,
+              requested_from: fromDate,
+              returned_min_date: outcome.returnedMin,
+              returned_max_date: outcome.returnedMax,
+              not_booked: outcome.notBooked,
+              other_currency: outcome.otherCurrency,
+            }
+            if (outcome.truncated) {
+              // The bank had not finished: the first import stays owed (the
+              // runner did not complete it) and the cron asks again. Answered
+              // as an outcome, never as a finished import of what came (PH 195).
+              initialSyncError = INITIAL_SYNC_INCOMPLETE
+              log.warn('[enable-banking] Inline initial backfill incomplete: the bank had more pages, cron will retry', {
+                connectionId: connection.id,
+                ...summary,
+              })
+            } else {
+              initialSyncSummary = summary
+              log.info('[enable-banking] Inline initial backfill complete', {
+                connectionId: connection.id,
+                ...initialSyncSummary,
+              })
+            }
+          } catch (syncError) {
+            initialSyncError = syncError instanceof Error ? syncError.message : String(syncError)
+            log.error('[enable-banking] Inline initial backfill failed: cron will retry', {
+              connectionId: connection.id,
+              error: initialSyncError,
+              userId: ctx.userId,
+              companyId,
+            })
+          }
+        }
+
+        return NextResponse.json({
+          success: true,
+          enabled_count: enabledSet.size,
+          total_count: existing.length,
+          ...(initialSyncSummary ? { initial_sync: initialSyncSummary } : {}),
+          ...(initialSyncError ? { initial_sync_error: initialSyncError } : {}),
+        })
+      },
+    },
+    {
+      method: 'DELETE',
+      path: '/disconnect',
+      handler: async (request: Request, ctx: ExtensionContext) => {
+        const log = ctx.log
+        const supabase = ctx.supabase
+
+        const companyId = ctx.companyId
+
+        const rl = await checkRateLimit({
+          prefix: 'enable-banking:disconnect',
+          identifier: ctx.userId,
+          ...RATE_LIMIT_DISCONNECT,
+        })
+        if (!rl.ok) return rl.response!
+
+        const parsed = z.object({ connection_id: z.uuid() }).safeParse(await request.json().catch(() => null))
+        if (!parsed.success) return errorResponse(parsed.error, log)
+        const { connection_id } = parsed.data
+
+        try {
+          await retireBankConnection({
+            supabase,
+            companyId,
+            userId: ctx.userId,
+            connectionId: connection_id,
+            log,
+            emit: ctx.emit,
+          })
+        } catch (error) {
+          return errorResponse(error, log)
+        }
+
+        return NextResponse.json({ success: true })
+      },
+    },
+  ],
+
+  eventHandlers: [],
+}

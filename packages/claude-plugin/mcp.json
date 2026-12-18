@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "nonox": {
+      "type": "streamable-http",
+      "url": "https://app.nonox.levelpartner.ai/api/extensions/ext/mcp-server/mcp"
+    }
+  }
+}

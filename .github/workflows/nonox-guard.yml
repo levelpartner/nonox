@@ -1,0 +1,31 @@
+name: nonox-guard
+# Secret scan on every push, and a check that public code never imports private/.
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install gitleaks
+        run: |
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz | tar -xz gitleaks
+          sudo mv gitleaks /usr/local/bin/
+      - name: Public-safety check
+        run: |
+          # Scan the tree as it would be published (.publicignore paths excluded).
+          mkdir -p /tmp/export
+          if [ -f .publicignore ]; then rsync -a --exclude .git --exclude-from=.publicignore ./ /tmp/export/; else rsync -a --exclude .git ./ /tmp/export/; fi
+          deny=""; [ -f private/publish-denylist.txt ] && deny=private/publish-denylist.txt
+          scripts/nonox/check-public-safe.sh /tmp/export $deny
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - name: Cloudflare stack tests
+        working-directory: cloudflare
+        run: (if [ -f package-lock.json ]; then npm ci; else npm install --no-fund --no-audit; fi) && npx tsc --noEmit && node --test test/*.test.ts

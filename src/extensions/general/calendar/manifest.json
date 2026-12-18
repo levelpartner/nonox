@@ -1,0 +1,19 @@
+{
+  "id": "calendar",
+  "sector": "general",
+  "exportName": "calendarExtension",
+  "entryPoint": "@/extensions/general/calendar",
+  "workspace": null,
+  "requiredEnvVars": [],
+  "optionalEnvVars": [],
+  "npmDependencies": ["ics"],
+  "definition": {
+    "name": "Kalender",
+    "category": "operations",
+    "icon": "Calendar",
+    "dataPattern": "core",
+    "readsCoreTables": ["invoices", "deadlines", "customers"],
+    "description": "Synka deadlines och fakturornas förfallodagar med Apple Calendar, Google Calendar eller Outlook",
+    "longDescription": "Prenumerera på deadlines och fakturornas förfallodagar i Apple Calendar, Google Calendar eller Outlook. Länken skapar du under Inställningar, Ditt konto."
+  }
+}

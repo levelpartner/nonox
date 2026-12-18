@@ -1,0 +1,7 @@
+# Build context for services/arelle-validator/Dockerfile (built from the repository root).
+*
+!services/arelle-validator/requirements.txt
+!services/arelle-validator/serve.py
+!services/arelle-validator/arelle_validator
+!docs/reference/bokslut/taxonomi/taxonomi-paket-*.zip
+**/__pycache__

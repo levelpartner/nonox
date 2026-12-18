@@ -1,0 +1,525 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type Stripe from 'stripe'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import type { Logger } from '@/lib/logger'
+import type { UsageKind } from '../kinds'
+
+const countMock = vi.hoisted(() => vi.fn())
+vi.mock('../counters', () => ({ countUsageByCompany: (...args: unknown[]) => countMock(...args) }))
+
+import { closeUsagePeriod, invoiceLineDescription, previousUsagePeriod } from '../close-period'
+import { usageLine } from '../kinds'
+
+type Row = Record<string, unknown>
+
+/** An in-memory service client: reads filter the table's rows, upserts are recorded. */
+function fakeService(tables: Record<string, Row[]>) {
+  const upserts: Row[] = []
+  const from = (table: string) => {
+    const filters: Array<(row: Row) => boolean> = []
+    const builder = {
+      select: () => builder,
+      in: (column: string, values: unknown[]) => {
+        filters.push((row) => values.includes(row[column]))
+        return builder
+      },
+      eq: (column: string, value: unknown) => {
+        filters.push((row) => row[column] === value)
+        return builder
+      },
+      is: (column: string, value: unknown) => {
+        filters.push((row) => (row[column] ?? null) === value)
+        return builder
+      },
+      neq: (column: string, value: unknown) => {
+        filters.push((row) => row[column] !== value)
+        return builder
+      },
+      order: () => builder,
+      range: () => builder,
+      upsert: (rows: Row[]) => {
+        upserts.push(...rows)
+        return Promise.resolve({ error: null })
+      },
+      then: (resolve: (value: { data: Row[]; error: null }) => unknown) =>
+        resolve({ data: (tables[table] ?? []).filter((row) => filters.every((f) => f(row))), error: null }),
+    }
+    return builder
+  }
+  return { service: { from } as unknown as SupabaseClient, upserts }
+}
+
+function fakeStripe() {
+  let item = 0
+  const invoiceItemsCreate = vi.fn().mockImplementation(async () => ({ id: `ii_${++item}` }))
+  // Stripe refuses these two together (parameters_exclusive), in these words.
+  const invoicesCreate = vi.fn().mockImplementation(async (params: Record<string, unknown>) => {
+    if ('subscription' in params && 'pending_invoice_items_behavior' in params) {
+      throw new Error('You may only specify one of these parameters: pending_invoice_items_behavior, subscription.')
+    }
+    return { id: 'in_1' }
+  })
+  const finalizeInvoice = vi.fn().mockResolvedValue({ id: 'in_1', status: 'open' })
+  const stripe = { invoices: { create: invoicesCreate, finalizeInvoice }, invoiceItems: { create: invoiceItemsCreate } }
+  return { stripe: stripe as unknown as Stripe, invoicesCreate, finalizeInvoice, invoiceItemsCreate }
+}
+
+const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), child: vi.fn() } as unknown as Logger
+
+/** The month's counts by kind, and `before` what earlier months counted (for an amount included once). */
+function counts(byKind: Partial<Record<UsageKind, Record<string, number>>>, before: Partial<Record<UsageKind, Record<string, number>>> = {}) {
+  countMock.mockImplementation(async (_service: unknown, kind: UsageKind, _period: string, options?: { before?: boolean }) =>
+    new Map(Object.entries((options?.before ? before : byKind)[kind] ?? {})),
+  )
+}
+
+const PERIOD = '2026-09'
+const monthly = { company_id: 'c1', status: 'active', stripe_customer_id: 'cus_1', stripe_subscription_id: 'sub_1', plan: 'monthly' }
+const yearly = { ...monthly, plan: 'yearly' }
+const consent = (kind: UsageKind, unit_price_ore: number) => ({
+  company_id: 'c1',
+  kind,
+  unit_price_ore,
+  included: 10,
+  accepted_by: 'u1',
+  accepted_at: '2026-09-12T08:00:00Z',
+  revoked_at: null,
+})
+const BILLED = new Set<UsageKind>(['bank_payment', 'peppol_send'])
+
+beforeEach(() => {
+  vi.clearAllMocks()
+})
+
+describe('closeUsagePeriod', () => {
+  it('writes previews and touches no Stripe while billing is off', async () => {
+    counts({ bank_payment: { c1: 14 }, kivra_send: { c1: 3 } })
+    const { service, upserts } = fakeService({ company_subscriptions: [monthly], usage_consents: [consent('bank_payment', 200)] })
+    const s = fakeStripe()
+
+    const result = await closeUsagePeriod(service, PERIOD, { stripe: s.stripe, billed: new Set(), log })
+
+    expect(s.invoiceItemsCreate).not.toHaveBeenCalled()
+    expect(result).toMatchObject({ companies: 1, statements: 2, billed: [], failed: [] })
+    expect(upserts).toEqual([
+      expect.objectContaining({ kind: 'bank_payment', used: 14, billable: 4, amount_ore: 800, status: 'preview', reason: 'billing_off' }),
+      expect.objectContaining({ kind: 'kivra_send', used: 3, included: 0, billable: 3, amount_ore: 900, status: 'preview', reason: 'billing_off' }),
+    ])
+  })
+
+  it('never bills what nobody accepted', async () => {
+    counts({ bank_payment: { c1: 14 } })
+    const { service, upserts } = fakeService({ company_subscriptions: [monthly] })
+    const s = fakeStripe()
+
+    await closeUsagePeriod(service, PERIOD, { stripe: s.stripe, billed: BILLED, log })
+
+    expect(s.invoiceItemsCreate).not.toHaveBeenCalled()
+    expect(upserts).toEqual([expect.objectContaining({ status: 'preview', reason: 'no_consent', amount_ore: 800 })])
+  })
+
+  it('needs a new acceptance after a price rise', async () => {
+    counts({ bank_payment: { c1: 14 } })
+    const { service, upserts } = fakeService({ company_subscriptions: [monthly], usage_consents: [consent('bank_payment', 150)] })
+
+    await closeUsagePeriod(service, PERIOD, { stripe: fakeStripe().stripe, billed: BILLED, log })
+
+    expect(upserts).toEqual([expect.objectContaining({ status: 'preview', reason: 'no_consent' })])
+  })
+
+  it("puts a monthly plan's lines on its subscription, for the next subscription invoice", async () => {
+    counts({ bank_payment: { c1: 14 }, peppol_send: { c1: 12 } })
+    const { service, upserts } = fakeService({
+      company_subscriptions: [monthly],
+      usage_consents: [consent('bank_payment', 200), consent('peppol_send', 100)],
+      // Peppol part of the plan: its sends keep 1 kr.
+      peppol_access: [{ company_id: 'c1', status: 'enabled', included_in_plan: true }],
+    })
+    const s = fakeStripe()
+
+    const result = await closeUsagePeriod(service, PERIOD, { stripe: s.stripe, billed: BILLED, log })
+
+    expect(result.billed).toEqual([{ companyId: 'c1', amountOre: 1000, invoiceId: null }])
+    expect(s.invoiceItemsCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        customer: 'cus_1',
+        subscription: 'sub_1',
+        currency: 'sek',
+        amount: 800,
+        tax_behavior: 'exclusive',
+        description: 'Betalningar via banken, september 2026: 4 st à 2,00 kr',
+      }),
+      { idempotencyKey: 'usage-item:c1:2026-09:bank_payment' },
+    )
+    expect(s.invoiceItemsCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ amount: 200, description: 'Skickade e-fakturor via Peppol, september 2026: 2 st à 1,00 kr' }),
+      { idempotencyKey: 'usage-item:c1:2026-09:peppol_send' },
+    )
+    // No bill of its own: the items wait for the subscription's next invoice.
+    expect(s.invoicesCreate).not.toHaveBeenCalled()
+    expect(upserts.filter((r) => r.status === 'billed')).toEqual([
+      expect.objectContaining({ kind: 'bank_payment', stripe_invoice_item_id: 'ii_1', stripe_invoice_id: null }),
+      expect.objectContaining({ kind: 'peppol_send', stripe_invoice_item_id: 'ii_2', stripe_invoice_id: null }),
+    ])
+  })
+
+  it('bills a send above what is included at 2 kr where Peppol is the add-on, and needs a new acceptance from one opened at 1 kr', async () => {
+    counts({ peppol_send: { c1: 12 } })
+    const addon = [{ company_id: 'c1', status: 'enabled', included_in_plan: false }]
+    const opened = fakeService({ company_subscriptions: [monthly], usage_consents: [consent('peppol_send', 200)], peppol_access: addon })
+    const s = fakeStripe()
+
+    const result = await closeUsagePeriod(opened.service, PERIOD, { stripe: s.stripe, billed: BILLED, log })
+
+    expect(result.billed).toEqual([{ companyId: 'c1', amountOre: 400, invoiceId: null }])
+    expect(s.invoiceItemsCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ amount: 400, description: 'Skickade e-fakturor via Peppol, september 2026: 2 st à 2,00 kr' }),
+      { idempotencyKey: 'usage-item:c1:2026-09:peppol_send' },
+    )
+
+    counts({ peppol_send: { c1: 12 } })
+    const old = fakeService({ company_subscriptions: [monthly], usage_consents: [consent('peppol_send', 100)], peppol_access: addon })
+    await closeUsagePeriod(old.service, PERIOD, { stripe: fakeStripe().stripe, billed: BILLED, log })
+    expect(old.upserts).toEqual([expect.objectContaining({ kind: 'peppol_send', status: 'preview', reason: 'no_consent', unit_price_ore: 200 })])
+  })
+
+  it("gives a yearly plan's lines an invoice for the subscription every month, charged at once", async () => {
+    counts({ bank_payment: { c1: 14 } })
+    const { service, upserts } = fakeService({ company_subscriptions: [yearly], usage_consents: [consent('bank_payment', 200)] })
+    const s = fakeStripe()
+
+    const result = await closeUsagePeriod(service, PERIOD, { stripe: s.stripe, billed: BILLED, log })
+
+    expect(result.failed).toEqual([])
+    expect(result.billed).toEqual([{ companyId: 'c1', amountOre: 800, invoiceId: 'in_1' }])
+    // The item waits on the subscription first; an invoice for that subscription then takes
+    // it. `subscription` alone says so: pending_invoice_items_behavior beside it is refused.
+    expect(s.invoiceItemsCreate).toHaveBeenCalledWith(expect.objectContaining({ customer: 'cus_1', subscription: 'sub_1' }), expect.anything())
+    expect(s.invoiceItemsCreate.mock.invocationCallOrder[0]).toBeLessThan(s.invoicesCreate.mock.invocationCallOrder[0])
+    expect(s.invoicesCreate).toHaveBeenCalledTimes(1)
+    expect(s.invoicesCreate).toHaveBeenCalledWith(
+      {
+        customer: 'cus_1',
+        subscription: 'sub_1',
+        collection_method: 'charge_automatically',
+        auto_advance: true,
+        description: 'Styckavgifter september 2026',
+        metadata: { company_id: 'c1', period: PERIOD, purpose: 'usage_statement' },
+      },
+      { idempotencyKey: 'usage-invoice:c1:2026-09' },
+    )
+    expect(s.finalizeInvoice).toHaveBeenCalledWith('in_1', { auto_advance: true })
+    expect(upserts.at(-1)).toMatchObject({ status: 'billed', stripe_invoice_item_id: 'ii_1', stripe_invoice_id: 'in_1' })
+  })
+
+  it('uses the company allowance, packs included, as the included amount for bank payments', async () => {
+    counts({ bank_payment: { c1: 110 } })
+    const { service, upserts } = fakeService({
+      company_subscriptions: [monthly],
+      company_bank_payment_allowances: [{ company_id: 'c1', monthly_payments: 10, purchased_packs: 1 }],
+      usage_consents: [consent('bank_payment', 200)],
+    })
+
+    await closeUsagePeriod(service, PERIOD, { stripe: fakeStripe().stripe, billed: BILLED, log })
+
+    expect(upserts).toEqual([expect.objectContaining({ included: 110, billable: 0, status: 'preview', reason: 'nothing_billable' })])
+  })
+
+  it('counts signed documents against the company\'s first three in all: earlier months leave the rest', async () => {
+    counts({ signing: { c1: 2, c2: 2 } }, { signing: { c1: 2 } })
+    const { service, upserts } = fakeService({ company_subscriptions: [monthly, { ...monthly, company_id: 'c2' }] })
+
+    await closeUsagePeriod(service, PERIOD, { stripe: fakeStripe().stripe, billed: new Set<UsageKind>(['signing']), log })
+
+    expect(countMock).toHaveBeenCalledWith(service, 'signing', PERIOD, { before: true })
+    expect(upserts).toEqual([
+      expect.objectContaining({ company_id: 'c1', kind: 'signing', used: 2, included: 1, billable: 1, amount_ore: 1000, reason: 'no_consent' }),
+      expect.objectContaining({ company_id: 'c2', kind: 'signing', used: 2, included: 3, billable: 0, reason: 'nothing_billable' }),
+    ])
+  })
+
+  it.each([['monthly', monthly], ['yearly', yearly]])(
+    'puts the lines of a %s subscription started during the trial on it, with no invoice: they are charged with its first payment',
+    async (_plan, plan) => {
+      counts({ bank_payment: { c1: 14 } })
+      const { service, upserts } = fakeService({
+        company_subscriptions: [{ ...plan, status: 'trialing' }],
+        usage_consents: [consent('bank_payment', 200)],
+      })
+      const s = fakeStripe()
+
+      const result = await closeUsagePeriod(service, PERIOD, { stripe: s.stripe, billed: BILLED, log })
+
+      expect(s.invoiceItemsCreate).toHaveBeenCalledWith(
+        expect.objectContaining({ customer: 'cus_1', subscription: 'sub_1', amount: 800 }),
+        { idempotencyKey: `usage-item:c1:${PERIOD}:bank_payment` },
+      )
+      expect(s.invoicesCreate).not.toHaveBeenCalled()
+      expect(s.finalizeInvoice).not.toHaveBeenCalled()
+      expect(result.billed).toEqual([{ companyId: 'c1', amountOre: 800, invoiceId: null }])
+      expect(upserts.at(-1)).toMatchObject({ status: 'billed', stripe_invoice_item_id: 'ii_1', stripe_invoice_id: null })
+    },
+  )
+
+  it('never charges a trial whose subscription was started without the charge opened', async () => {
+    counts({ bank_payment: { c1: 14 } })
+    const { service, upserts } = fakeService({ company_subscriptions: [{ ...monthly, status: 'trialing' }] })
+    const s = fakeStripe()
+
+    await closeUsagePeriod(service, PERIOD, { stripe: s.stripe, billed: BILLED, log })
+
+    expect(s.invoiceItemsCreate).not.toHaveBeenCalled()
+    expect(upserts).toEqual([expect.objectContaining({ status: 'preview', reason: 'no_consent' })])
+  })
+
+  it.each([
+    ['a past-due card', { ...monthly, status: 'past_due' }, []],
+    ['a company without a subscription of its own', null, []],
+    ['a demo company', monthly, [{ company_id: 'c1', is_sandbox: true }]],
+  ])('never charges %s', async (_label, subscription, settings) => {
+    counts({ bank_payment: { c1: 14 } })
+    const { service, upserts } = fakeService({
+      company_subscriptions: subscription ? [subscription] : [],
+      company_settings: settings,
+      usage_consents: [consent('bank_payment', 200)],
+    })
+    const s = fakeStripe()
+
+    await closeUsagePeriod(service, PERIOD, { stripe: s.stripe, billed: BILLED, log })
+
+    expect(s.invoiceItemsCreate).not.toHaveBeenCalled()
+    expect(upserts).toEqual([expect.objectContaining({ status: 'preview', reason: 'not_paying', amount_ore: 800 })])
+  })
+
+  // The close runs at 06:00 UTC on the 1st and reads the charges open then. September in Stockholm ends
+  // 2026-09-30T22:00:00Z: a charge opened after that was not open in September, however early in October.
+  describe('a charge opened after the month ended', () => {
+    const openedAt = (kind: UsageKind, unit_price_ore: number, accepted_at: string) => ({ ...consent(kind, unit_price_ore), accepted_at })
+
+    it('never bills the month before for a kind counted as it stands at the run: a bank account opened half an hour into the new month', async () => {
+      // Four live accounts when the close runs, two above what is included.
+      counts({ bank_account: { c1: 4 } })
+      const { service, upserts } = fakeService({
+        company_subscriptions: [monthly],
+        usage_consents: [openedAt('bank_account', 2000, '2026-09-30T22:30:00Z')],
+      })
+      const s = fakeStripe()
+
+      const result = await closeUsagePeriod(service, PERIOD, { stripe: s.stripe, billed: new Set<UsageKind>(['bank_account']), log })
+
+      expect(s.invoiceItemsCreate).not.toHaveBeenCalled()
+      expect(result.billed).toEqual([])
+      expect(upserts).toEqual([expect.objectContaining({ kind: 'bank_account', billable: 2, amount_ore: 4000, status: 'preview', reason: 'no_consent' })])
+    })
+
+    it('never bills the month before for a kind counted by its events: payments sent while the stop held', async () => {
+      counts({ bank_payment: { c1: 14 } })
+      const { service, upserts } = fakeService({
+        company_subscriptions: [monthly],
+        // At the first instant of October, and the morning of the close.
+        usage_consents: [openedAt('bank_payment', 200, '2026-09-30T22:00:00.000Z')],
+      })
+      const s = fakeStripe()
+
+      await closeUsagePeriod(service, PERIOD, { stripe: s.stripe, billed: BILLED, log })
+
+      expect(s.invoiceItemsCreate).not.toHaveBeenCalled()
+      expect(upserts).toEqual([expect.objectContaining({ kind: 'bank_payment', status: 'preview', reason: 'no_consent', amount_ore: 800 })])
+    })
+
+    it('bills a charge opened inside the month, its last minute too, for both kinds of count', async () => {
+      counts({ bank_account: { c1: 4 }, bank_payment: { c1: 14 } })
+      const { service, upserts } = fakeService({
+        company_subscriptions: [monthly],
+        usage_consents: [openedAt('bank_account', 2000, '2026-09-30T21:59:59Z'), openedAt('bank_payment', 200, '2026-09-01T07:00:00+02:00')],
+      })
+      const s = fakeStripe()
+
+      const result = await closeUsagePeriod(service, PERIOD, { stripe: s.stripe, billed: new Set<UsageKind>(['bank_account', 'bank_payment']), log })
+
+      expect(result.billed).toEqual([{ companyId: 'c1', amountOre: 4800, invoiceId: null }])
+      expect(upserts.filter((r) => r.status === 'billed').map((r) => r.kind)).toEqual(['bank_payment', 'bank_account'])
+    })
+  })
+
+  it('previews everything without Stripe', async () => {
+    counts({ bank_payment: { c1: 14 } })
+    const { service, upserts } = fakeService({ company_subscriptions: [monthly], usage_consents: [consent('bank_payment', 200)] })
+
+    await closeUsagePeriod(service, PERIOD, { stripe: null, billed: BILLED, log })
+
+    expect(upserts).toEqual([expect.objectContaining({ status: 'preview', reason: 'not_paying' })])
+  })
+
+  it('never touches a statement already billed', async () => {
+    counts({ bank_payment: { c1: 14 } })
+    const { service, upserts } = fakeService({
+      company_subscriptions: [monthly],
+      usage_consents: [consent('bank_payment', 200)],
+      usage_statements: [{ id: 's1', company_id: 'c1', period: PERIOD, kind: 'bank_payment', status: 'billed' }],
+    })
+    const s = fakeStripe()
+
+    const result = await closeUsagePeriod(service, PERIOD, { stripe: s.stripe, billed: BILLED, log })
+
+    expect(s.invoiceItemsCreate).not.toHaveBeenCalled()
+    expect(upserts).toEqual([])
+    expect(result.billed).toEqual([])
+  })
+
+  it('leaves a company with half-made or failed lines for a person', async () => {
+    counts({ bank_payment: { c1: 14 } })
+    const { service, upserts } = fakeService({
+      company_subscriptions: [monthly],
+      usage_consents: [consent('bank_payment', 200)],
+      usage_statements: [{ id: 's1', company_id: 'c1', period: PERIOD, kind: 'bank_payment', status: 'failed' }],
+    })
+    const s = fakeStripe()
+
+    const result = await closeUsagePeriod(service, PERIOD, { stripe: s.stripe, billed: BILLED, log })
+
+    expect(result.needsAttention).toEqual(['c1'])
+    expect(s.invoiceItemsCreate).not.toHaveBeenCalled()
+    expect(upserts).toEqual([])
+  })
+
+  it('records a Stripe refusal on the statements, with the lines it got as far as', async () => {
+    counts({ bank_payment: { c1: 14 }, peppol_send: { c1: 12 } })
+    const { service, upserts } = fakeService({
+      company_subscriptions: [monthly],
+      usage_consents: [consent('bank_payment', 200), consent('peppol_send', 200)],
+    })
+    const s = fakeStripe()
+    s.invoiceItemsCreate.mockImplementationOnce(async () => ({ id: 'ii_1' })).mockRejectedValueOnce(new Error('rate_limited'))
+
+    const result = await closeUsagePeriod(service, PERIOD, { stripe: s.stripe, billed: BILLED, log })
+
+    expect(result.failed).toEqual([{ companyId: 'c1', error: 'rate_limited' }])
+    expect(upserts.slice(-2)).toEqual([
+      expect.objectContaining({ kind: 'bank_payment', status: 'failed', error: 'rate_limited', stripe_invoice_item_id: 'ii_1' }),
+      expect.objectContaining({ kind: 'peppol_send', status: 'failed', error: 'rate_limited', stripe_invoice_item_id: null }),
+    ])
+  })
+
+  describe('a byrå client covered by its byrå\'s agreement', () => {
+    const byraTables = (extra: Record<string, Row[]> = {}): Record<string, Row[]> => ({
+      companies: [{ id: 'c2', team_id: 't1' }],
+      teams: [{ id: 't1', name: 'Byrån AB', kind: 'byra' }],
+      capability_grants: [{ team_id: 't1', source: 'manual', capability_key: 'bookkeeping', expires_at: null }],
+      ...extra,
+    })
+    const accountsOpen = { company_id: 'c2', kind: 'bank_account', unit_price_ore: 2000, included: 2, accepted_by: 'u1', accepted_at: '2026-09-12T08:00:00Z', revoked_at: null }
+    const billed = new Set<UsageKind>(['bank_account'])
+
+    it('writes its open lines as manual, for the byrå\'s invoice, and makes no Stripe line', async () => {
+      counts({ bank_account: { c2: 4 } })
+      const { service, upserts } = fakeService(byraTables({ usage_consents: [accountsOpen] }))
+      const s = fakeStripe()
+
+      const result = await closeUsagePeriod(service, PERIOD, { stripe: s.stripe, billed, log })
+
+      expect(s.invoiceItemsCreate).not.toHaveBeenCalled()
+      expect(upserts).toEqual([
+        expect.objectContaining({ company_id: 'c2', kind: 'bank_account', used: 4, included: 2, billable: 2, amount_ore: 4000, status: 'manual', reason: 'byra_agreement' }),
+      ])
+      expect(result.manual).toEqual([{ companyId: 'c2', teamId: 't1', teamName: 'Byrån AB', lines: [expect.objectContaining({ kind: 'bank_account', billable: 2 })] }])
+      expect(result.billed).toEqual([])
+    })
+
+    it('previews what the byrå has not asked to open', async () => {
+      counts({ bank_account: { c2: 4 } })
+      const { service, upserts } = fakeService(byraTables())
+      const result = await closeUsagePeriod(service, PERIOD, { stripe: fakeStripe().stripe, billed, log })
+      expect(upserts).toEqual([expect.objectContaining({ company_id: 'c2', status: 'preview', reason: 'no_consent' })])
+      expect(result.manual).toEqual([])
+    })
+
+    it('never writes or lists a manual line twice on a rerun', async () => {
+      counts({ bank_account: { c2: 4 } })
+      const { service, upserts } = fakeService(
+        byraTables({ usage_consents: [accountsOpen], usage_statements: [{ id: 's1', company_id: 'c2', kind: 'bank_account', status: 'manual', period: PERIOD }] }),
+      )
+      const result = await closeUsagePeriod(service, PERIOD, { stripe: fakeStripe().stripe, billed, log })
+      expect(upserts).toEqual([])
+      expect(result.manual).toEqual([])
+    })
+
+    it('treats a byrå team whose agreement ended as nobody paying', async () => {
+      counts({ bank_account: { c2: 4 } })
+      const ended = byraTables({ usage_consents: [accountsOpen] })
+      ended.capability_grants = [{ team_id: 't1', source: 'manual', capability_key: 'bookkeeping', expires_at: '2026-01-01T00:00:00Z' }]
+      const { service, upserts } = fakeService(ended)
+      await closeUsagePeriod(service, PERIOD, { stripe: fakeStripe().stripe, billed, log })
+      expect(upserts).toEqual([expect.objectContaining({ status: 'preview', reason: 'not_paying' })])
+    })
+  })
+
+  describe('a company covered by an agreement of its own', () => {
+    const cancelled = { company_id: 'c3', status: 'canceled', stripe_customer_id: 'cus_3', stripe_subscription_id: 'sub_3', plan: 'monthly' }
+    const ownTables = (extra: Record<string, Row[]> = {}): Record<string, Row[]> => ({
+      company_subscriptions: [cancelled],
+      capability_grants: [{ company_id: 'c3', team_id: null, source: 'comp', capability_key: 'ai', expires_at: null }],
+      ...extra,
+    })
+    const kivraOpen = { company_id: 'c3', kind: 'kivra_send', unit_price_ore: 300, included: 0, accepted_by: 'u1', accepted_at: '2026-09-12T08:00:00Z', revoked_at: null }
+    const billed = new Set<UsageKind>(['kivra_send'])
+
+    it('writes its open lines as manual, for its own invoice, and makes no Stripe line', async () => {
+      counts({ kivra_send: { c3: 2 } })
+      const { service, upserts } = fakeService(ownTables({ usage_consents: [kivraOpen] }))
+      const s = fakeStripe()
+
+      const result = await closeUsagePeriod(service, PERIOD, { stripe: s.stripe, billed, log })
+
+      expect(s.invoiceItemsCreate).not.toHaveBeenCalled()
+      expect(upserts).toEqual([
+        expect.objectContaining({ company_id: 'c3', kind: 'kivra_send', billable: 2, amount_ore: 600, status: 'manual', reason: 'own_agreement' }),
+      ])
+      expect(result.manual).toEqual([{ companyId: 'c3', teamId: null, teamName: null, lines: [expect.objectContaining({ kind: 'kivra_send', billable: 2 })] }])
+    })
+
+    it('previews what nobody has opened, and what a trial grant alone covers as nobody paying', async () => {
+      counts({ kivra_send: { c3: 2 } })
+      const unopened = fakeService(ownTables())
+      expect((await closeUsagePeriod(unopened.service, PERIOD, { stripe: fakeStripe().stripe, billed, log })).manual).toEqual([])
+      expect(unopened.upserts).toEqual([expect.objectContaining({ status: 'preview', reason: 'no_consent' })])
+
+      const trial = ownTables({ usage_consents: [kivraOpen] })
+      trial.capability_grants = [{ company_id: 'c3', team_id: null, source: 'trial', capability_key: 'ai', expires_at: '2099-01-01T00:00:00Z' }]
+      const trialOnly = fakeService(trial)
+      await closeUsagePeriod(trialOnly.service, PERIOD, { stripe: fakeStripe().stripe, billed, log })
+      expect(trialOnly.upserts).toEqual([expect.objectContaining({ status: 'preview', reason: 'not_paying' })])
+    })
+
+    it('bills a company that also has a subscription that pays on the subscription', async () => {
+      counts({ kivra_send: { c3: 2 } })
+      const { service, upserts } = fakeService(ownTables({ company_subscriptions: [{ ...cancelled, status: 'active' }], usage_consents: [kivraOpen] }))
+      const s = fakeStripe()
+      const result = await closeUsagePeriod(service, PERIOD, { stripe: s.stripe, billed, log })
+      expect(s.invoiceItemsCreate).toHaveBeenCalledTimes(1)
+      expect(result.manual).toEqual([])
+      expect(upserts.at(-1)).toEqual(expect.objectContaining({ status: 'billed' }))
+    })
+  })
+
+  it('refuses the current month', async () => {
+    const { service } = fakeService({})
+    const now = new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Stockholm' }).slice(0, 7)
+    await expect(closeUsagePeriod(service, now, { stripe: null, billed: new Set(), log })).rejects.toThrow(/not a closed month/)
+    await expect(closeUsagePeriod(service, '2026-13', { stripe: null, billed: new Set(), log })).rejects.toThrow(/not a closed month/)
+  })
+})
+
+describe('previousUsagePeriod', () => {
+  it('steps back one month, across a year', () => {
+    expect(previousUsagePeriod('2026-11')).toBe('2026-10')
+    expect(previousUsagePeriod('2027-01')).toBe('2026-12')
+  })
+})
+
+describe('invoiceLineDescription', () => {
+  it('names the kind, the month, the count and the unit price', () => {
+    expect(invoiceLineDescription(usageLine('peppol_send', 25), '2026-12')).toBe('Skickade e-fakturor via Peppol, december 2026: 15 st à 2,00 kr')
+    expect(invoiceLineDescription(usageLine('peppol_send', 25, null, 100), '2026-12')).toBe('Skickade e-fakturor via Peppol, december 2026: 15 st à 1,00 kr')
+  })
+})

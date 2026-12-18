@@ -1,0 +1,683 @@
+import { describe, it, expect } from 'vitest'
+import { readFileSync, readdirSync } from 'node:fs'
+import { resolve } from 'node:path'
+import type { SupabaseClient } from '@supabase/supabase-js'
+import {
+  buildUnderlagPlan,
+  isPeriodLocked,
+  planPermitsAttach,
+  underlagHeldElsewhere,
+  underlagHeldElsewhereMessages,
+  UNDERLAG_FILENAME_RULE_ID,
+  type UnderlagAttachTarget,
+} from '@/lib/documents/underlag-import'
+import type { FiscalPeriodRow, VoucherRow } from '@/lib/documents/voucher-ref-resolver'
+import { getErrorEntry } from '@/lib/errors/structured-errors'
+
+const PERIOD_OPEN = 'period-open'
+const PERIOD_LOCKED = 'period-locked'
+
+const PERIODS: FiscalPeriodRow[] = [
+  {
+    id: PERIOD_OPEN,
+    period_start: '2024-01-01',
+    period_end: '2024-12-31',
+    is_closed: false,
+    locked_at: null,
+  },
+  {
+    id: PERIOD_LOCKED,
+    period_start: '2023-01-01',
+    period_end: '2023-12-31',
+    is_closed: true,
+    locked_at: null,
+  },
+]
+
+function makeVoucher(overrides: Partial<VoucherRow> & Pick<VoucherRow, 'id'>): VoucherRow {
+  return {
+    fiscal_period_id: PERIOD_OPEN,
+    entry_date: '2024-03-14',
+    description: 'Inköp kontorsmaterial',
+    voucher_series: 'A',
+    voucher_number: 47,
+    source_voucher_series: 'A',
+    source_voucher_number: 31,
+    ...overrides,
+  }
+}
+
+/**
+ * Minimal Supabase double keyed on the query SHAPE rather than call order:
+ * buildUnderlagPlan fires the voucher and period reads concurrently, so an
+ * order-sensitive queue would make these tests flaky for no benefit.
+ */
+function makeSupabase(opts: {
+  vouchers: VoucherRow[]
+  periods?: FiscalPeriodRow[]
+  /** Total migrated entries in the company, regardless of the number filter. */
+  sourceRefCount?: number
+}): SupabaseClient {
+  const periods = opts.periods ?? PERIODS
+
+  const from = (table: string) => {
+    let filteredByNumber = false
+
+    const result = () => {
+      if (table === 'fiscal_periods') return { data: periods, error: null, count: periods.length }
+      // Only the number-filtered read returns the voucher rows; the bare
+      // count read answers "does this ledger have ANY source refs at all".
+      return {
+        data: filteredByNumber ? opts.vouchers : [],
+        error: null,
+        count: opts.sourceRefCount ?? opts.vouchers.length,
+      }
+    }
+
+    const chain: Record<string, unknown> = {}
+    for (const method of ['select', 'eq', 'not', 'order', 'limit', 'maybeSingle', 'single']) {
+      chain[method] = () => chain
+    }
+    chain.in = () => {
+      filteredByNumber = true
+      return chain
+    }
+    chain.range = () => Promise.resolve(result())
+    chain.then = (onFulfilled: (value: unknown) => unknown) =>
+      Promise.resolve(result()).then(onFulfilled)
+    return chain
+  }
+
+  return { from } as unknown as SupabaseClient
+}
+
+describe('buildUnderlagPlan', () => {
+  it('matches a filename prefix to the migrated verifikat it names', async () => {
+    const supabase = makeSupabase({ vouchers: [makeVoucher({ id: 'je-1' })] })
+
+    const plan = await buildUnderlagPlan(supabase, 'company-1', [
+      'A31_8c2db060-79ba-4b6e-9f3d-4b0042aa5c52.pdf',
+    ], PERIOD_OPEN)
+
+    expect(plan.rows[0]).toMatchObject({
+      file_name: 'A31_8c2db060-79ba-4b6e-9f3d-4b0042aa5c52.pdf',
+      status: 'matched',
+      parsed_ref: { series: 'A', number: 31 },
+      journal_entry_id: 'je-1',
+    })
+    expect(plan.rows[0].candidates[0]).toMatchObject({
+      voucher_label: 'A47',
+      source_voucher_label: 'A31',
+      period_locked: false,
+    })
+    expect(plan.summary).toMatchObject({ total: 1, matched: 1 })
+  })
+
+  it('matches on the SOURCE number, not our renumbered one', async () => {
+    // The import renumbered source A31 to A47. A file named after our own
+    // number must NOT match: A47 does not exist in the source system.
+    const supabase = makeSupabase({ vouchers: [makeVoucher({ id: 'je-1' })] })
+
+    const plan = await buildUnderlagPlan(supabase, 'company-1', ['A47_kvitto.pdf'], PERIOD_OPEN)
+
+    expect(plan.rows[0].status).toBe('no_match')
+  })
+
+  it('reports a locked period instead of proposing a link the DB will refuse', async () => {
+    const supabase = makeSupabase({
+      vouchers: [makeVoucher({ id: 'je-1', fiscal_period_id: PERIOD_LOCKED })],
+    })
+
+    const plan = await buildUnderlagPlan(supabase, 'company-1', ['A31.pdf'], PERIOD_LOCKED)
+
+    expect(plan.rows[0]).toMatchObject({ status: 'period_locked', journal_entry_id: 'je-1' })
+    expect(plan.rows[0].candidates[0].period_locked).toBe(true)
+    expect(plan.summary.period_locked).toBe(1)
+  })
+
+  it('treats a period with locked_at set as locked even when not closed', async () => {
+    const supabase = makeSupabase({
+      vouchers: [makeVoucher({ id: 'je-1' })],
+      periods: [{ ...PERIODS[0], locked_at: '2025-01-31T00:00:00Z' }],
+    })
+
+    const plan = await buildUnderlagPlan(supabase, 'company-1', ['A31.pdf'], PERIOD_OPEN)
+
+    expect(plan.rows[0].status).toBe('period_locked')
+  })
+
+  it('resolves ONLY inside the declared year when a ref exists in several', async () => {
+    const supabase = makeSupabase({
+      vouchers: [
+        makeVoucher({ id: 'je-2023', fiscal_period_id: PERIOD_LOCKED, entry_date: '2023-03-14' }),
+        makeVoucher({ id: 'je-2024' }),
+      ],
+    })
+
+    const plan = await buildUnderlagPlan(supabase, 'company-1', ['A31.pdf'], PERIOD_OPEN)
+
+    expect(plan.rows[0].status).toBe('matched')
+    expect(plan.rows[0].journal_entry_id).toBe('je-2024')
+    // The other year's A31 is not even offered as a candidate.
+    expect(plan.rows[0].candidates.map((c) => c.journal_entry_id)).toEqual(['je-2024'])
+  })
+
+  it('NEVER proposes a verifikat outside the declared year, even as the only one', async () => {
+    // The defect this scoping exists for: a partial migration, or a year whose
+    // A31 the importer skipped, leaves exactly one A31 in the whole ledger.
+    // Treating that single hit as identity attached a 2023 receipt to a 2025
+    // verifikat, permanently and undetectably.
+    const supabase = makeSupabase({
+      vouchers: [makeVoucher({ id: 'je-other-year', fiscal_period_id: PERIOD_LOCKED })],
+    })
+
+    const plan = await buildUnderlagPlan(supabase, 'company-1', ['A31.pdf'], PERIOD_OPEN)
+
+    expect(plan.rows[0].status).toBe('no_match')
+    expect(plan.rows[0].journal_entry_id).toBeNull()
+    expect(plan.rows[0].candidates).toEqual([])
+  })
+
+  it('still hands back a choice when one ref repeats INSIDE the declared year', async () => {
+    const supabase = makeSupabase({
+      vouchers: [
+        makeVoucher({ id: 'je-a' }),
+        makeVoucher({ id: 'je-b', entry_date: '2024-09-02' }),
+      ],
+    })
+
+    const plan = await buildUnderlagPlan(supabase, 'company-1', ['A31.pdf'], PERIOD_OPEN)
+
+    expect(plan.rows[0].status).toBe('ambiguous')
+    expect(plan.rows[0].journal_entry_id).toBeNull()
+    expect(plan.rows[0].candidates.map((c) => c.journal_entry_id)).toEqual(['je-a', 'je-b'])
+    expect(plan.summary.ambiguous).toBe(1)
+  })
+
+  it('reports which year the plan was resolved against', async () => {
+    const supabase = makeSupabase({ vouchers: [makeVoucher({ id: 'je-1' })] })
+
+    const plan = await buildUnderlagPlan(supabase, 'company-1', ['A31.pdf'], PERIOD_OPEN)
+
+    expect(plan.fiscal_period_id).toBe(PERIOD_OPEN)
+  })
+
+  it('never auto-selects a collision-list ref, even on a clean single hit', async () => {
+    // "A4.pdf" is a scanner's paper size far more often than verifikat A4,
+    // and verifikat A4 exists in every migrated ledger, so the collision is
+    // guaranteed. The parse survives, the pre-tick does not.
+    const supabase = makeSupabase({
+      vouchers: [makeVoucher({ id: 'je-a4', source_voucher_number: 4, voucher_number: 4 })],
+    })
+
+    const plan = await buildUnderlagPlan(supabase, 'company-1', ['A4 scan.pdf'], PERIOD_OPEN)
+
+    expect(plan.rows[0]).toMatchObject({
+      status: 'needs_confirmation',
+      parsed_ref: { series: 'A', number: 4 },
+      journal_entry_id: 'je-a4',
+    })
+  })
+
+  it('never auto-selects a series-less filename, even on a single hit', async () => {
+    const supabase = makeSupabase({ vouchers: [makeVoucher({ id: 'je-1' })] })
+
+    const plan = await buildUnderlagPlan(supabase, 'company-1', ['31.pdf'], PERIOD_OPEN)
+
+    expect(plan.rows[0]).toMatchObject({
+      status: 'needs_confirmation',
+      parsed_ref: { series: null, number: 31 },
+      journal_entry_id: 'je-1',
+    })
+    expect(plan.summary.needs_confirmation).toBe(1)
+  })
+
+  it('reports an unreadable filename as unparsed without touching the ledger', async () => {
+    const supabase = makeSupabase({ vouchers: [makeVoucher({ id: 'je-1' })] })
+
+    const plan = await buildUnderlagPlan(supabase, 'company-1', ['kvitto ica.pdf'], PERIOD_OPEN)
+
+    expect(plan.rows[0]).toMatchObject({
+      status: 'unparsed',
+      parsed_ref: null,
+      journal_entry_id: null,
+      candidates: [],
+    })
+    expect(plan.summary.unparsed).toBe(1)
+  })
+
+  it('flags a ledger with no source refs at all, so the miss is explained', async () => {
+    const supabase = makeSupabase({ vouchers: [], sourceRefCount: 0 })
+
+    const plan = await buildUnderlagPlan(supabase, 'company-1', ['A31.pdf'], PERIOD_OPEN)
+
+    expect(plan.rows[0].status).toBe('no_match')
+    expect(plan.no_source_refs).toBe(true)
+  })
+
+  it('does not blame missing source refs when the ledger has them', async () => {
+    const supabase = makeSupabase({ vouchers: [], sourceRefCount: 120 })
+
+    const plan = await buildUnderlagPlan(supabase, 'company-1', ['A31.pdf'], PERIOD_OPEN)
+
+    expect(plan.rows[0].status).toBe('no_match')
+    expect(plan.no_source_refs).toBe(false)
+  })
+
+  it('skips the diagnostic round-trip once anything matched', async () => {
+    const supabase = makeSupabase({ vouchers: [makeVoucher({ id: 'je-1' })], sourceRefCount: 0 })
+
+    const plan = await buildUnderlagPlan(supabase, 'company-1', ['A31.pdf', 'kvitto.pdf'], PERIOD_OPEN)
+
+    expect(plan.no_source_refs).toBe(false)
+  })
+
+  it('counts a mixed batch correctly', async () => {
+    const supabase = makeSupabase({ vouchers: [makeVoucher({ id: 'je-1' })] })
+
+    const plan = await buildUnderlagPlan(supabase, 'company-1', [
+      'A31_a.pdf',
+      'A31_b.pdf',
+      'A99.pdf',
+      'kvitto.pdf',
+    ], PERIOD_OPEN)
+
+    expect(plan.summary).toEqual({
+      total: 4,
+      matched: 2,
+      needs_confirmation: 0,
+      ambiguous: 0,
+      period_locked: 0,
+      no_match: 1,
+      unparsed: 1,
+    })
+  })
+})
+
+describe('planPermitsAttach', () => {
+  it('override permits an unresolvable filename onto any same-year target', async () => {
+    const supabase = makeSupabase({ vouchers: [] })
+
+    await expect(
+      planPermitsAttach(supabase, 'company-1', 'kvitto ica.pdf', 'je-1', PERIOD_OPEN, true),
+    ).resolves.toBe(true)
+    // A parsed ref with no candidate in the year is unresolvable too.
+    await expect(
+      planPermitsAttach(supabase, 'company-1', 'A99.pdf', 'je-1', PERIOD_OPEN, true),
+    ).resolves.toBe(true)
+  })
+
+  it('override does NOT permit a resolvable filename onto a different target', async () => {
+    // The hole this closes: a lying client could set override=true and scatter
+    // cleanly-named underlag across arbitrary same-year verifikat.
+    const supabase = makeSupabase({ vouchers: [makeVoucher({ id: 'je-1' })] })
+
+    await expect(
+      planPermitsAttach(supabase, 'company-1', 'A31.pdf', 'je-other', PERIOD_OPEN, true),
+    ).resolves.toBe(false)
+    // The target the filename actually points at stays permitted, of course.
+    await expect(
+      planPermitsAttach(supabase, 'company-1', 'A31.pdf', 'je-1', PERIOD_OPEN, true),
+    ).resolves.toBe(true)
+  })
+
+  it('accepts the entry the filename resolves to', async () => {
+    const supabase = makeSupabase({ vouchers: [makeVoucher({ id: 'je-1' })] })
+
+    await expect(planPermitsAttach(supabase, 'company-1', 'A31.pdf', 'je-1', PERIOD_OPEN, false)).resolves.toBe(true)
+  })
+
+  it('accepts any candidate of an ambiguous filename: the user picked one', async () => {
+    const supabase = makeSupabase({
+      vouchers: [makeVoucher({ id: 'je-a' }), makeVoucher({ id: 'je-b' })],
+    })
+
+    await expect(
+      planPermitsAttach(supabase, 'company-1', 'A31.pdf', 'je-b', PERIOD_OPEN, false),
+    ).resolves.toBe(true)
+  })
+
+  it('refuses a target in another fiscal year even when the ref matches', async () => {
+    const supabase = makeSupabase({
+      vouchers: [makeVoucher({ id: 'je-other-year', fiscal_period_id: PERIOD_LOCKED })],
+    })
+
+    await expect(
+      planPermitsAttach(supabase, 'company-1', 'A31.pdf', 'je-other-year', PERIOD_OPEN, false),
+    ).resolves.toBe(false)
+  })
+
+  it('refuses an entry the filename does not point at', async () => {
+    const supabase = makeSupabase({ vouchers: [makeVoucher({ id: 'je-1' })] })
+
+    await expect(planPermitsAttach(supabase, 'company-1', 'A31.pdf', 'je-other', PERIOD_OPEN, false)).resolves.toBe(
+      false,
+    )
+  })
+
+  it('refuses an unreadable filename outright', async () => {
+    const supabase = makeSupabase({ vouchers: [makeVoucher({ id: 'je-1' })] })
+
+    await expect(planPermitsAttach(supabase, 'company-1', 'kvitto.pdf', 'je-1', PERIOD_OPEN, false)).resolves.toBe(
+      false,
+    )
+  })
+})
+
+describe('isPeriodLocked', () => {
+  // Two receipt-migration previews (this plan and nonox_link_documents_to_vouchers)
+  // predict the trigger's refusal with this one predicate, so it must keep
+  // saying what the LATEST definition of the trigger function says.
+  it('mirrors enforce_period_lock_documents', () => {
+    const dir = resolve(__dirname, '../../../../supabase/migrations')
+    const pattern = /CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+public\.enforce_period_lock_documents\s*\(\)[\s\S]*?\$\$;/gi
+    let latest: string | undefined
+    for (const file of readdirSync(dir).filter((f) => f.endsWith('.sql')).sort()) {
+      for (const match of readFileSync(resolve(dir, file), 'utf8').match(pattern) ?? []) latest = match
+    }
+    expect(latest).toMatch(/JOIN public\.fiscal_periods fp ON fp\.id = je\.fiscal_period_id/)
+    expect(latest).toMatch(/IF v_is_closed OR v_locked_at IS NOT NULL THEN/)
+
+    expect(isPeriodLocked({ is_closed: false, locked_at: null })).toBe(false)
+    expect(isPeriodLocked({ is_closed: true, locked_at: null })).toBe(true)
+    expect(isPeriodLocked({ is_closed: false, locked_at: '2026-09-26T08:33:14Z' })).toBe(true)
+    // An entry without a period: the trigger's lookup finds no row and lets the link through.
+    expect(isPeriodLocked(undefined)).toBe(false)
+  })
+})
+
+describe('underlagHeldElsewhere', () => {
+  const HASH = 'a'.repeat(64)
+  const PERIOD_EARLIER = 'period-earlier'
+
+  /** A31 of the declared year: where the filename points. */
+  const TARGET: UnderlagAttachTarget = {
+    id: 'je-target',
+    fiscal_period_id: PERIOD_OPEN,
+    source_voucher_series: 'A',
+    source_voucher_number: 31,
+  }
+
+  interface Copy {
+    id: string
+    journal_entry_id: string
+    link_evidence: Record<string, unknown> | null
+  }
+
+  const byImport = (reference: string) => ({ rule_id: UNDERLAG_FILENAME_RULE_ID, reference })
+  const fromProvider = { source_system: 'fortnox' }
+
+  function entry(id: string, overrides: Record<string, unknown> = {}) {
+    return {
+      id,
+      fiscal_period_id: PERIOD_OPEN,
+      entry_date: '2024-04-02',
+      voucher_series: 'A',
+      voucher_number: 12,
+      source_voucher_series: 'A',
+      source_voucher_number: 57,
+      ...overrides,
+    }
+  }
+
+  /** Answers the two reads by table, and records the filters each one sent. */
+  function makeHolderSupabase(opts: {
+    copies: Copy[]
+    entries?: Record<string, unknown>[]
+    copiesError?: { message: string }
+    entriesError?: { message: string }
+  }) {
+    const filters: { table: string; method: string; args: unknown[] }[] = []
+    const from = (table: string) => {
+      const result = () => {
+        if (table === 'document_attachments') {
+          return opts.copiesError ? { data: null, error: opts.copiesError } : { data: opts.copies, error: null }
+        }
+        return opts.entriesError ? { data: null, error: opts.entriesError } : { data: opts.entries ?? [], error: null }
+      }
+      const chain: Record<string, unknown> = {}
+      for (const method of ['eq', 'in', 'not']) {
+        chain[method] = (...args: unknown[]) => {
+          filters.push({ table, method, args })
+          return chain
+        }
+      }
+      for (const method of ['select', 'order']) chain[method] = () => chain
+      chain.range = () => Promise.resolve(result())
+      chain.then = (onFulfilled: (value: unknown) => unknown) => Promise.resolve(result()).then(onFulfilled)
+      return chain
+    }
+    return { supabase: { from } as unknown as SupabaseClient, filters }
+  }
+
+  it('answers null when no current underlag in the company has the bytes', async () => {
+    const { supabase } = makeHolderSupabase({ copies: [] })
+
+    await expect(underlagHeldElsewhere(supabase, 'company-1', HASH, TARGET, { filename: 'A31_x.pdf' })).resolves.toBeNull()
+  })
+
+  it('reads only current versions on a verifikat, inside the company, by the bytes', async () => {
+    const { supabase, filters } = makeHolderSupabase({ copies: [] })
+
+    await underlagHeldElsewhere(supabase, 'company-1', HASH, TARGET, { filename: 'A31_x.pdf' })
+
+    expect(filters).toEqual(
+      expect.arrayContaining([
+        { table: 'document_attachments', method: 'eq', args: ['company_id', 'company-1'] },
+        { table: 'document_attachments', method: 'eq', args: ['sha256_hash', HASH] },
+        { table: 'document_attachments', method: 'eq', args: ['is_current_version', true] },
+        { table: 'document_attachments', method: 'not', args: ['journal_entry_id', 'is', null] },
+      ]),
+    )
+  })
+
+  it('names the verifikat the provider migration carried the file onto: the reported case', async () => {
+    // A31 of the earlier year, carried over with its file; the folder's copy
+    // of that file then resolved to A31 of the year picked.
+    const { supabase, filters } = makeHolderSupabase({
+      copies: [{ id: 'doc-1', journal_entry_id: 'je-earlier', link_evidence: fromProvider }],
+      entries: [entry('je-earlier', { fiscal_period_id: PERIOD_EARLIER, entry_date: '2023-03-14', source_voucher_number: 31 })],
+    })
+
+    await expect(underlagHeldElsewhere(supabase, 'company-1', HASH, TARGET, { filename: 'A31_x.pdf' })).resolves.toEqual({
+      voucher: 'A12',
+      journal_entry_id: 'je-earlier',
+      entry_date: '2023-03-14',
+      document_id: 'doc-1',
+    })
+    // The holder is read inside the company too.
+    expect(filters).toEqual(
+      expect.arrayContaining([{ table: 'journal_entries', method: 'eq', args: ['company_id', 'company-1'] }]),
+    )
+  })
+
+  it('names a copy the provider migration carried over in the same year: a supplier invoice number read as A42', async () => {
+    const { supabase } = makeHolderSupabase({
+      copies: [{ id: 'doc-1', journal_entry_id: 'je-invoice', link_evidence: fromProvider }],
+      entries: [entry('je-invoice', { source_voucher_series: 'D', source_voucher_number: 17 })],
+    })
+
+    const held = await underlagHeldElsewhere(supabase, 'company-1', HASH, { ...TARGET, source_voucher_number: 42 }, { filename: '42_x.pdf' })
+
+    expect(held?.journal_entry_id).toBe('je-invoice')
+  })
+
+  it('never takes a bare number for the export naming a second verifikat', async () => {
+    // The folder holds the invoice twice: D17_x.pdf from the verifikat
+    // export, which the import put on D17, and 42_y.pdf named after the
+    // supplier invoice number, confirmed against A42 in a bulk tick.
+    const { supabase } = makeHolderSupabase({
+      copies: [{ id: 'doc-1', journal_entry_id: 'je-invoice', link_evidence: byImport('D17_x.pdf') }],
+      entries: [entry('je-invoice', { source_voucher_series: 'D', source_voucher_number: 17 })],
+    })
+
+    const held = await underlagHeldElsewhere(supabase, 'company-1', HASH, { ...TARGET, source_voucher_number: 42 }, { filename: '42_y.pdf' })
+
+    expect(held?.journal_entry_id).toBe('je-invoice')
+  })
+
+  it('never takes one bare name confirmed against two series for two names', async () => {
+    // 42_y.pdf confirmed as D42 in one run and as A42 in the next.
+    const { supabase } = makeHolderSupabase({
+      copies: [{ id: 'doc-1', journal_entry_id: 'je-d42', link_evidence: byImport('42_y.pdf') }],
+      entries: [entry('je-d42', { source_voucher_series: 'D', source_voucher_number: 42 })],
+    })
+
+    const held = await underlagHeldElsewhere(supabase, 'company-1', HASH, { ...TARGET, source_voucher_number: 42 }, { filename: '42_y.pdf' })
+
+    expect(held?.journal_entry_id).toBe('je-d42')
+  })
+
+  it('lets the file reach the verifikat its series name points at after a bare number placed it elsewhere', async () => {
+    // The bare number may have been the wrong guess, and that link cannot be
+    // moved: refusing here would leave the file only there.
+    const { supabase } = makeHolderSupabase({
+      copies: [{ id: 'doc-1', journal_entry_id: 'je-a42', link_evidence: byImport('42_y.pdf') }],
+      entries: [entry('je-a42', { source_voucher_number: 42 })],
+    })
+
+    await expect(
+      underlagHeldElsewhere(supabase, 'company-1', HASH, { ...TARGET, source_voucher_series: 'D', source_voucher_number: 17 }, { filename: 'D17_x.pdf' }),
+    ).resolves.toBeNull()
+  })
+
+  it('names a copy this import made from the same number in another year', async () => {
+    const { supabase } = makeHolderSupabase({
+      copies: [{ id: 'doc-1', journal_entry_id: 'je-earlier', link_evidence: byImport('A31_x.pdf') }],
+      entries: [entry('je-earlier', { fiscal_period_id: PERIOD_EARLIER, source_voucher_number: 31 })],
+    })
+
+    const held = await underlagHeldElsewhere(supabase, 'company-1', HASH, TARGET, { filename: 'A31_x.pdf' })
+
+    expect(held?.journal_entry_id).toBe('je-earlier')
+  })
+
+  it('lets through a file the export lists under another verifikat too, in the year or across its end', async () => {
+    // An invoice and its payment: the old system had the file on both and
+    // exported it once per verifikat, each copy named after its own.
+    for (const fiscalPeriodId of [PERIOD_OPEN, PERIOD_EARLIER]) {
+      const { supabase } = makeHolderSupabase({
+        copies: [{ id: 'doc-1', journal_entry_id: 'je-invoice', link_evidence: byImport('A57_x.pdf') }],
+        entries: [entry('je-invoice', { fiscal_period_id: fiscalPeriodId })],
+      })
+
+      await expect(underlagHeldElsewhere(supabase, 'company-1', HASH, TARGET, { filename: 'A31_x.pdf' })).resolves.toBeNull()
+    }
+  })
+
+  it('lets through the same source verifikat in the same year: the copy a year imported again carries', async () => {
+    const { supabase } = makeHolderSupabase({
+      copies: [{ id: 'doc-1', journal_entry_id: 'je-first-copy', link_evidence: byImport('a31.pdf') }],
+      // Series compare case-insensitively, as the resolver compares them.
+      entries: [entry('je-first-copy', { source_voucher_series: 'a', source_voucher_number: 31 })],
+    })
+
+    await expect(underlagHeldElsewhere(supabase, 'company-1', HASH, TARGET, { filename: 'A31_x.pdf' })).resolves.toBeNull()
+  })
+
+  it('names a copy a person placed, or one with no recorded basis', async () => {
+    for (const link_evidence of [null, { rule_id: 'auto_reference' }]) {
+      const { supabase } = makeHolderSupabase({
+        copies: [{ id: 'doc-1', journal_entry_id: 'je-other', link_evidence }],
+        entries: [entry('je-other')],
+      })
+
+      const held = await underlagHeldElsewhere(supabase, 'company-1', HASH, TARGET, { filename: 'A31_x.pdf' })
+
+      expect(held?.journal_entry_id).toBe('je-other')
+    }
+  })
+
+  it('names even an export copy when the person picked this target by hand', async () => {
+    const { supabase } = makeHolderSupabase({
+      copies: [{ id: 'doc-1', journal_entry_id: 'je-invoice', link_evidence: byImport('A57_x.pdf') }],
+      entries: [entry('je-invoice')],
+    })
+
+    const held = await underlagHeldElsewhere(supabase, 'company-1', HASH, TARGET, { filename: null })
+
+    expect(held?.journal_entry_id).toBe('je-invoice')
+  })
+
+  it('answers null when the bytes are already on the target itself, whatever else holds them', async () => {
+    const { supabase } = makeHolderSupabase({
+      copies: [
+        { id: 'doc-0', journal_entry_id: 'je-earlier', link_evidence: fromProvider },
+        { id: 'doc-1', journal_entry_id: TARGET.id, link_evidence: byImport('A31_x.pdf') },
+      ],
+      entries: [entry('je-earlier', { fiscal_period_id: PERIOD_EARLIER, source_voucher_number: 31 })],
+    })
+
+    await expect(underlagHeldElsewhere(supabase, 'company-1', HASH, TARGET, { filename: 'A31_x.pdf' })).resolves.toBeNull()
+  })
+
+  it('names the first copy that keeps the file off, past the export copies before it', async () => {
+    const { supabase } = makeHolderSupabase({
+      copies: [
+        { id: 'doc-1', journal_entry_id: 'je-invoice', link_evidence: byImport('A57_x.pdf') },
+        { id: 'doc-2', journal_entry_id: 'je-earlier', link_evidence: fromProvider },
+      ],
+      entries: [entry('je-invoice'), entry('je-earlier', { fiscal_period_id: PERIOD_EARLIER, source_voucher_number: 31 })],
+    })
+
+    const held = await underlagHeldElsewhere(supabase, 'company-1', HASH, TARGET, { filename: 'A31_x.pdf' })
+
+    expect(held).toMatchObject({ journal_entry_id: 'je-earlier', document_id: 'doc-2' })
+  })
+
+  it('still refuses a holder it cannot read, unnamed', async () => {
+    const { supabase } = makeHolderSupabase({
+      copies: [{ id: 'doc-1', journal_entry_id: 'je-gone', link_evidence: byImport('A57_x.pdf') }],
+      entries: [],
+    })
+
+    await expect(underlagHeldElsewhere(supabase, 'company-1', HASH, TARGET, { filename: 'A31_x.pdf' })).resolves.toEqual({
+      voucher: '-',
+      journal_entry_id: 'je-gone',
+      entry_date: null,
+      document_id: 'doc-1',
+    })
+  })
+
+  it('throws when either read fails, so a failure never reads as nowhere else', async () => {
+    const copiesDown = makeHolderSupabase({ copies: [], copiesError: { message: 'timeout' } })
+    await expect(
+      underlagHeldElsewhere(copiesDown.supabase, 'company-1', HASH, TARGET, { filename: 'A31_x.pdf' }),
+    ).rejects.toThrow('timeout')
+
+    const entriesDown = makeHolderSupabase({
+      copies: [{ id: 'doc-1', journal_entry_id: 'je-other', link_evidence: fromProvider }],
+      entriesError: { message: 'timeout' },
+    })
+    await expect(
+      underlagHeldElsewhere(entriesDown.supabase, 'company-1', HASH, TARGET, { filename: 'A31_x.pdf' }),
+    ).rejects.toThrow(/holder lookup failed/)
+  })
+})
+
+describe('underlagHeldElsewhereMessages', () => {
+  it('names where the file is and where it was headed, with both dates', () => {
+    const messages = underlagHeldElsewhereMessages(
+      { voucher: 'A12', entry_date: '2023-03-14' },
+      { voucher_series: 'A', voucher_number: 47, entry_date: '2024-03-14' },
+    )
+
+    expect(messages.message_sv).toBe(
+      'Filen är redan underlag på verifikation A12 (2023-03-14) och kopplas därför inte till A47 (2024-03-14). ' +
+        'Hör filen till båda, öppna A47 och lägg till filen med Lägg till underlag.',
+    )
+    expect(messages.message_en).toBe(
+      'The file is already underlag on verifikat A12 (2023-03-14), so it was not attached to A47 (2024-03-14). ' +
+        'If it belongs to both, open A47 and add the file with Add document.',
+    )
+  })
+
+  it('is the registry text word for word when neither verifikat can be named', () => {
+    const entry = getErrorEntry('UNDERLAG_ALREADY_ELSEWHERE')
+    const messages = underlagHeldElsewhereMessages({ voucher: '-', entry_date: null }, {})
+
+    expect(entry?.httpStatus).toBe(409)
+    expect(messages.message_sv).toBe(entry?.message_sv)
+    expect(messages.message_en).toBe(entry?.message_en)
+  })
+})

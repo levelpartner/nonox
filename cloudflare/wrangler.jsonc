@@ -1,0 +1,53 @@
+// NoNox on Cloudflare: template for your own deployment.
+// Copy, set APP_HOST/API_HOST and the routes to your own domain, then run
+// `npm run setup` (see cloudflare/README.md).
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "nonox",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "workers_dev": false,
+
+  "version_metadata": { "binding": "VERSION" },
+  "vars": {
+    "APP_HOST": "app.example.com",
+    "API_HOST": "api.example.com",
+    "BRAND_NAME": "NoNox",
+    "DISABLE_SIGNUP": "false",
+    "AUTH_AUTOCONFIRM": "false",
+    "LOCATION_HINT": "",
+    "R2_BUCKET": "nonox-storage",
+    "R2_ENDPOINT": "https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
+  },
+  "routes": [
+    { "pattern": "app.example.com", "custom_domain": true },
+    { "pattern": "api.example.com", "custom_domain": true }
+  ],
+
+  // One minute tick; the Worker decides which jobs are due (src/jobs.ts).
+  "triggers": { "crons": ["* * * * *"] },
+
+  "containers": [
+    {
+      "class_name": "App",
+      "image": "../docker/Dockerfile",
+      "image_build_context": "..",
+      "instance_type": "standard-2",
+      "max_instances": 3, "rollout_step_percentage": 100
+    },
+    { "class_name": "Auth", "image": "docker.io/supabase/gotrue:v2.199.0", "instance_type": "basic", "max_instances": 3, "rollout_step_percentage": 100 },
+    { "class_name": "Rest", "image": "./containers/rest/Dockerfile", "instance_type": "basic", "max_instances": 3, "rollout_step_percentage": 100 },
+    { "class_name": "Storage", "image": "docker.io/supabase/storage-api:v1.109.2", "instance_type": "basic", "max_instances": 3, "rollout_step_percentage": 100 }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "APP", "class_name": "App" },
+      { "name": "AUTH", "class_name": "Auth" },
+      { "name": "REST", "class_name": "Rest" },
+      { "name": "STORAGE", "class_name": "Storage" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["App", "Auth", "Rest", "Storage"] }]
+}

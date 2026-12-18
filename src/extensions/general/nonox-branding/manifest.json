@@ -1,0 +1,20 @@
+{
+  "id": "nonox-branding",
+  "sector": "general",
+  "exportName": "nonoxBrandingExtension",
+  "entryPoint": "@/extensions/general/nonox-branding",
+  "workspace": null,
+  "branding": true,
+  "requiredEnvVars": [],
+  "optionalEnvVars": [],
+  "npmDependencies": [],
+  "definition": {
+    "name": "NoNox branding",
+    "category": "operations",
+    "icon": "Cloud",
+    "dataPattern": "core",
+    "readsCoreTables": [],
+    "description": "NoNox name, logo and colours.",
+    "longDescription": "Brands the app as NoNox. Contact addresses and the legal entity come from the BRANDING_* environment variables of each deployment (see cloudflare/README.md)."
+  }
+}
